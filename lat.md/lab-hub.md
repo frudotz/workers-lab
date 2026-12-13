@@ -17,6 +17,10 @@ Pull request, showcase, digest and security posts carry an image card rendered b
 
 A Worker cannot render a PNG within the free CPU limit, so `lab/hub/workers/cards.ts` records the post in D1 and queues the text with a delay. `.github/workflows/cards.yml` renders the card with `lab/hub/cards/render/` and hands it back, authenticated by a GitHub identity token; whoever claims the row first sends, so nothing is posted twice and nothing is lost. A card arriving after the text replaces it; an hourly run catches late or held workflows. Pull requests run an empty trigger workflow and `cards.yml` follows it with `workflow_run`, from master, because GitHub blocks `pull_request_target` on public repositories.
 
+A pull request is posted when it is opened, reopened, marked ready or draft, closed or merged; pushes and description edits post nothing.
+
+Every group post ends with hashtags (kind, PR number, task, author, bot) so the group can be searched; the text is cut to fit, never the tags.
+
 ## Catalog and reservations
 
 Tasks are bundled from `tasks/tasks.json`; their status comes from `reservations/` on `master`. Tasks marked `open` (the own-idea tracks) stay available and list everyone who joined.

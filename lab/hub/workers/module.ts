@@ -30,7 +30,7 @@ import {
 } from './cards';
 import { deleteOwnCfAccount, getOwnCfUsage, saveOwnCfAccount, type CfAccountEnv } from './cf-accounts';
 import { pollForHub } from './rce';
-import { buildShowcasePost, cut, fitHtml, isDependencyBot, renderMarkdown, type PullRequestPayload } from './showcase';
+import { buildShowcasePost, cut, hashtags, isDependencyBot, prTags, renderMarkdown, tagged, type PullRequestPayload } from './showcase';
 
 export interface HubEnv extends Env {
   GITHUB_WEBHOOK_SECRET?: string;
@@ -95,6 +95,7 @@ export async function runHubCron(c: BotContext, hour: number): Promise<void> {
       chatId: Number(env.HUB_GROUP_ID),
       threadId: topicIdFor(env, 'announcements'),
       text: `<b>workers-lab daily digest</b>\nFree tasks: ${open} · taken: ${taken}`,
+      tags: hashtags('digest'),
     },
   }, 3600);
 }
@@ -172,8 +173,8 @@ async function sendPost(input: GroupPost, c: TaskContext): Promise<number[]> {
   const ids = (sent: unknown) => [sent].flat().map((m) => (m as { message_id?: number } | undefined)?.message_id).filter((id): id is number => typeof id === 'number');
   const { chatId, threadId, media, linkPreview, silent } = input;
   if (!chatId || !input.text) return [];
-  const text = fitHtml(input.text, media?.length ? 1024 : 4096);
-  const fallbackText = input.fallbackText && fitHtml(input.fallbackText, 4096);
+  const text = tagged(input.text, input.tags, media?.length ? 1024 : 4096);
+  const fallbackText = input.fallbackText && tagged(input.fallbackText, input.tags, 4096);
   // where and how every variant below is delivered
   const thread = {
     ...(threadId ? { message_thread_id: threadId } : {}),
@@ -339,6 +340,7 @@ export const hubModule = defineModule({
           chatId: Number(env.HUB_GROUP_ID),
           threadId,
           text: escapeHtml(text),
+          tags: hashtags('announce'),
         },
         enqueuedAt: Date.now(),
       });
@@ -404,7 +406,7 @@ export const hubModule = defineModule({
           const pr = payload.pull_request as PullRequestPayload | undefined;
           const action = typeof payload.action === 'string' ? payload.action : '';
           // merged pull requests are posted once, to the showcase; bot accounts post nothing
-          if (event === 'pull_request' && pr && !isDependencyBot(pr.user) && (!pr.merged || action === 'closed')) {
+          if (event === 'pull_request' && pr && CARD_ACTIONS.has(action) && !isDependencyBot(pr.user) && (!pr.merged || action === 'closed')) {
             const post: GroupPost = {
               chatId: Number(hubEnv.HUB_GROUP_ID),
               threadId: topicIdFor(hubEnv, pr.merged ? 'showcase' : 'prs'),
@@ -417,6 +419,7 @@ export const hubModule = defineModule({
                 text: showcase.text,
                 caption: showcase.caption,
                 fallbackText: showcase.fallbackText,
+                tags: showcase.tags,
                 media: showcase.media,
                 linkPreview: showcase.hasProofPreview,
               });
@@ -424,13 +427,10 @@ export const hubModule = defineModule({
               const num = typeof pr.number === 'number' ? ` #${pr.number}` : '';
               const title = renderMarkdown(cut(pr.title ?? '(untitled)', 300));
               post.text = `<b>PR ${escapeHtml(action)}${num}</b>: ${title}\nby <code>${escapeHtml(pr.user?.login ?? 'unknown')}</code>`;
+              post.tags = prTags(pr, action);
             }
-            if (CARD_ACTIONS.has(action)) {
-              const key = `pr:${pr.number ?? 0}:${action}:${pr.updated_at ?? delivery}`;
-              await queuePost(hubEnv as CardEnv, { key, ...prCard(pr, action, new Date()), post }, 240);
-            } else {
-              await hubEnv.TASKS.send({ name: 'sendTopicAlert', input: post, enqueuedAt: Date.now() });
-            }
+            const key = `pr:${pr.number ?? 0}:${action}:${pr.updated_at ?? delivery}`;
+            await queuePost(hubEnv as CardEnv, { key, ...prCard(pr, action, new Date()), post }, 240);
           }
         }
 

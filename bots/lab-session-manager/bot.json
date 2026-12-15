@@ -4,23 +4,19 @@
   "name": "Lab Session Manager",
   "course": "BGT207",
   "author": {
-    "name": "Your Name",
+    "name": "Hamza Arda Karabacak",
     "github": "frudotz"
   },
-  "summary": "Short one-sentence description of what your bot does.",
-  "platforms": [
-    "workers",
-    "tgcloud"
-  ],
-  "features": [
-    "kv",
-    "cron",
-    "callbacks"
-  ],
-  "commands": [
-    "ping"
-  ],
+  "summary": "Opt-in lab check-ins and a firewall-basics quiz in chat and a Mini App, with per-user timezone-aware reminders and automatic session summaries on Cloudflare Workers and Telegram Serverless.",
+  "platforms": ["workers", "tgcloud"],
+  "features": ["d1", "queues", "cron", "callbacks", "endpoints", "miniapp", "schedule"],
+  "commands": ["checkin", "quiz", "remind", "reminders", "sessions", "session", "summary", "tz", "app"],
   "dataStored": [
-    "lab_session_manager_items table (chat_id, created_at) — cleared by /forget"
+    "workers lab_sessions (code, title, opens_at, closes_at, summary_sent_at) — shared content, no personal data",
+    "workers lab_checkins (user_id, session_code, checked_in_at) — cleared by /forget",
+    "workers lab_quiz_answers (user_id, question_id, choice, answered_at) — the chosen option only, never a grade; cleared by /forget",
+    "workers lab_reminders (user_id, chat_id, text, due_at, queued_at, sent_at) — cleared by /forget",
+    "tgcloud lab_sessions, lab_checkins, lab_quiz_answers, lab_reminders, lab_settings (tz offset), lab_summaries — same scope, user rows cleared by /forget",
+    "engine core tables (users, profiles, events, sessions, counters, seen_updates) via @workers-lab/engine, including the /tz offset"
   ]
 }

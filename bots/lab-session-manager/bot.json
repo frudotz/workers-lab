@@ -1,0 +1,26 @@
+{
+  "id": "WRK-14",
+  "slug": "lab-session-manager",
+  "name": "Lab Session Manager",
+  "course": "BGT207",
+  "author": {
+    "name": "Your Name",
+    "github": "frudotz"
+  },
+  "summary": "Short one-sentence description of what your bot does.",
+  "platforms": [
+    "workers",
+    "tgcloud"
+  ],
+  "features": [
+    "kv",
+    "cron",
+    "callbacks"
+  ],
+  "commands": [
+    "ping"
+  ],
+  "dataStored": [
+    "lab_session_manager_items table (chat_id, created_at) — cleared by /forget"
+  ]
+}

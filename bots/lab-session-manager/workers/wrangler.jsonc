@@ -6,7 +6,7 @@
   "observability": { "enabled": true },
   "workers_dev": true,
   "assets": {
-    "directory": "../../../workers-engine/app",
+    "directory": "./app",
     "binding": "ASSETS",
     "run_worker_first": true
   },
@@ -33,7 +33,7 @@
     ]
   },
   "triggers": {
-    "crons": ["0 3 * * *"]
+    "crons": ["0 3 * * *", "* * * * *"]
   },
   "vars": {
     "PUBLIC_URL": "https://REPLACE_WITH_WORKER_URL",

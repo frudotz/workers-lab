@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="tr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <title>Lab Session Manager</title>
+  <link rel="stylesheet" href="app.css">
+  <!-- telegram-web-app.js gives initData, which the worker verifies (HMAC over the launch data);
+       app.css/app.js are same-origin, as the worker's CSP requires. -->
+  <script src="https://telegram.org/js/telegram-web-app.js" defer></script>
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <main>
+    <p class="eyebrow">BGT207 · Lab</p>
+    <h1>Lab Session Manager</h1>
+
+    <section id="loading"><p class="muted">Yükleniyor…</p></section>
+
+    <section id="telegram-only" hidden>
+      <p class="muted">Bu sayfa yalnızca Telegram içinde, botun Mini App’i olarak açılır.
+      Kimliğini Telegram imzalar; tarayıcıdan açılan kopyaya güvenilmez.</p>
+    </section>
+
+    <section id="app" hidden>
+      <h2 id="session-title">Lab oturumu</h2>
+      <div id="sessions"></div>
+
+      <h2 id="quiz-title">Bilgi kontrolü</h2>
+      <p class="muted small" id="quiz-note">İlk cevabın sayılır. Yalnızca seçtiğin şık saklanır; puan veya not tutulmaz.</p>
+      <div id="quiz-progress" class="muted small"></div>
+      <div id="quiz"></div>
+      <p id="quiz-result" role="status"></p>
+    </section>
+
+    <p id="error" class="error" role="alert" hidden></p>
+  </main>
+</body>
+</html>

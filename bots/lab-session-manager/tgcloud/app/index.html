@@ -3,14 +3,38 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <title>Template bot</title>
-  <script src="https://telegram.org/js/telegram-web-app.js"></script>
+  <meta name="color-scheme" content="light dark">
+  <title>Lab Session Manager</title>
+  <link rel="stylesheet" href="app.css">
+  <!-- telegram-web-app.js gives initData, which the platform verifies before an endpoint runs;
+       app.css/app.js are same-origin, as the static hosting CSP requires. -->
+  <script src="https://telegram.org/js/telegram-web-app.js" defer></script>
+  <script src="app.js" defer></script>
 </head>
 <body>
   <main>
-    <h1>Template bot</h1>
-    <p id="status">Open this page from the bot in Telegram.</p>
+    <p class="eyebrow">BGT207 · Lab</p>
+    <h1>Lab Session Manager</h1>
+
+    <section id="loading"><p class="muted">Loading…</p></section>
+
+    <section id="telegram-only" hidden>
+      <p class="muted">This page opens inside Telegram only, as the bot’s Mini App. Telegram signs
+      who you are; a copy opened from a browser is not trusted.</p>
+    </section>
+
+    <section id="app" hidden>
+      <h2>Lab session</h2>
+      <div id="sessions"></div>
+
+      <h2>Knowledge check</h2>
+      <p class="muted small" id="quiz-note">Your first answer counts. Only the option you pick is stored; no score or grade is kept.</p>
+      <div id="quiz-progress" class="muted small"></div>
+      <div id="quiz"></div>
+      <p id="quiz-result" role="status"></p>
+    </section>
+
+    <p id="error" class="error" role="alert" hidden></p>
   </main>
-  <script src="app.js"></script>
 </body>
 </html>

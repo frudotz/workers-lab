@@ -14,8 +14,9 @@
       }
     ]
   },
-  // Always UTC.
+  // Always UTC: the sweep dispatches by time; per-user zones are converted in code (lib/tz.js).
+  // /remind itself queues a precise delayed task (up to 24 h ahead) — the sweep is the backstop.
   "schedules": {
-    "cleanup": { "task": "cleanup", "cron": "15 3 * * *" }
+    "lab-sweep": { "task": "sweep", "cron": "*/5 * * * *" }
   }
 }

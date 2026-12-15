@@ -1,0 +1,45 @@
+/* The lab Mini App. Telegram sets --tg-theme-* on <html>; the fallbacks are for a plain browser. */
+:root {
+  --bg: var(--tg-theme-bg-color, #fbfbfa);
+  --fg: var(--tg-theme-text-color, #141414);
+  --muted: var(--tg-theme-hint-color, #6e6e73);
+  --accent: var(--tg-theme-button-color, #2a7de1);
+  --accent-fg: var(--tg-theme-button-text-color, #fff);
+  --line: color-mix(in srgb, var(--fg) 12%, transparent);
+  --danger: var(--tg-theme-destructive-text-color, #d23c3c);
+  --ok: #1d9a52;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-tg]) { --bg: #111; --fg: #f2f2f2; --muted: #9a9aa0; }
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; background: var(--bg); color: var(--fg); }
+body { font: 16px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif; }
+main { max-width: 32rem; margin: 0 auto; padding: 2.5rem 1.25rem 3rem; }
+.eyebrow { margin: 0; color: var(--muted); font-size: .8rem; letter-spacing: .08em; text-transform: uppercase; }
+h1 { margin: .25rem 0 1.5rem; font-size: 1.9rem; line-height: 1.15; letter-spacing: -.02em; }
+h2 { margin: 2rem 0 .75rem; font-size: 1.15rem; }
+section { display: grid; gap: .75rem; }
+section[hidden], [hidden] { display: none !important; }
+button {
+  display: block; width: 100%; padding: .85rem 1rem; border: 1px solid var(--line); border-radius: .75rem;
+  background: transparent; color: var(--fg); font: inherit; font-weight: 600; text-align: center; cursor: pointer;
+}
+button:disabled { opacity: .5; cursor: default; }
+.primary { background: var(--accent); color: var(--accent-fg); border-color: transparent; }
+.card {
+  border: 1px solid var(--line); border-radius: .75rem; padding: 1rem; display: grid; gap: .5rem;
+}
+.card .code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+.card .row { display: flex; justify-content: space-between; gap: 1rem; align-items: baseline; }
+.badge { color: var(--ok); font-weight: 700; }
+.muted { color: var(--muted); }
+.small { font-size: .875rem; margin: 0; }
+#quiz { display: grid; gap: .5rem; }
+#quiz .question { font-weight: 600; margin: .5rem 0 .25rem; }
+#quiz-result { font-weight: 700; min-height: 1.5rem; margin: .75rem 0 0; }
+#quiz-result.ok { color: var(--ok); }
+#quiz-result.bad { color: var(--danger); }
+.error { color: var(--danger); }
+ul { margin: 0; padding: 0; list-style: none; }
+li { padding: .5rem 0; border-top: 1px solid var(--line); }

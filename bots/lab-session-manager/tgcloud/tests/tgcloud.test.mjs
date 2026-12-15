@@ -373,12 +373,28 @@ test('forget reports a rejected delete without success', async () => {
   assert.match(calls.at(-1)[1].text, /Could not delete/);
 });
 
-test('private data and invalid TZ minutes are refused before storage', async () => {
+test('tgcloud accepts dates, amounts and ordinary phrases, and explains private-data rejections', async () => {
   await kv.set('admin:ids', [42]);
-  await bot.message(msg('/session lab1 Öğrenci no: 1'));
-  await bot.message(msg('/remind 09:30 Grade: 95'));
+  const allowed = ['Lab 20261215', '10000000 TL bütçe', 'not 3 madde yaz', 'grade 10 students', '100/100 kapasiteli'];
+  for (const [i, text] of allowed.entries()) {
+    await bot.message(msg(`/session lab${i} ${text}`));
+    await bot.message(msg(`/remind 09:3${i} ${text}`));
+  }
+  const rejected = [`ÖĞRENCİ no: ${'0'.repeat(8)}`, 'not: 85', 'grade=90'];
+  for (const text of rejected) {
+    await bot.message(msg(`/session blocked ${text}`));
+    assert.match(sent().at(-1).text, /Remove student numbers or grades from the session title/);
+    await bot.message(msg(`/remind 11:00 ${text}`));
+    assert.match(sent().at(-1).text, /Remove student numbers or grades from the reminder text/);
+  }
+  assert.deepEqual((await rows(labSessions)).map((row) => row.title), allowed);
+  assert.deepEqual((await rows(labReminders)).map((row) => row.text), allowed);
+});
+
+test('tgcloud rejects invalid TZ minutes before writing', async () => {
   await bot.message(msg('/tz +05:99'));
-  for (const table of [labSessions, labReminders, labSettings]) assert.equal(await db.$count(table), 0);
+  assert.match(sent().at(-1).text, /Usage/);
+  assert.equal(await db.$count(labSettings), 0);
 });
 
 test('Mini App uses EndpointError for ambiguous check-ins, noninteger choices, and a shared per-user limit', async () => {

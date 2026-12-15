@@ -8,7 +8,7 @@ import { fakeCore, fakeMessage, fakeCallback } from '../../../../workers-engine/
 import labBot, { checkinEndpoint, minuteSweep, quizAnswerEndpoint, sessionState } from '../module';
 import { QUIZ_QUESTIONS } from '../quiz';
 import { dispatchDueReminders, nextDueAt, parseLocalRemind, sendReminder } from '../reminders';
-import { createSession, parseNewSession, sendSessionSummary, type SessionRow } from '../sessions';
+import { createSession, sendSessionSummary, type SessionRow } from '../sessions';
 import { sqliteD1 } from './sqlite-d1';
 
 const bot = createBot([basics, labBot]);
@@ -383,12 +383,29 @@ test('forget confirmation reports rollback and clears only the caller’s counte
   sqlite.close();
 });
 
-test('Workers rejects student data and invalid TZ minutes before writing', async () => {
+test('Workers accepts dates, amounts and ordinary phrases, and explains private-data rejections', async () => {
   const { core, db, api } = fakeCore({ ADMIN_CHAT_IDS: '42' });
-  assert.equal(parseNewSession('lab1 Öğrenci no: 1'), null);
-  assert.equal(parseLocalRemind('09:30 Grade: 95'), null);
-  await handleMessage(bot.registry, fakeMessage('/session lab1 Öğrenci no: 1'), { ...core, bot });
-  await handleMessage(bot.registry, fakeMessage('/remind 09:30 Grade: 95'), { ...core, bot });
+  const run = (text: string) => handleMessage(bot.registry, fakeMessage(text), { ...core, bot });
+  const allowed = ['Lab 20261215', '10000000 TL bütçe', 'not 3 madde yaz', 'grade 10 students', '100/100 kapasiteli'];
+  for (const [i, text] of allowed.entries()) {
+    await run(`/session lab${i} ${text}`);
+    await run(`/remind 09:3${i} ${text}`);
+  }
+  const rejected = [`ÖĞRENCİ no: ${'0'.repeat(8)}`, 'not: 85', 'grade=90'];
+  for (const text of rejected) {
+    await run(`/session blocked ${text}`);
+    assert.match(String(api.sent().at(-1)?.text), /Remove student numbers or grades from the session title/);
+    await run(`/remind 11:00 ${text}`);
+    assert.match(String(api.sent().at(-1)?.text), /Remove student numbers or grades from the reminder text/);
+  }
+  const storedTexts = (table: string, index: number) => db.statements
+    .filter(({ sql }) => sql.startsWith(`INSERT INTO ${table} `)).map(({ binds }) => binds[index]);
+  assert.deepEqual(storedTexts('lab_sessions', 1), allowed);
+  assert.deepEqual(storedTexts('lab_reminders', 2), allowed);
+});
+
+test('Workers rejects invalid TZ minutes before writing', async () => {
+  const { core, db, api } = fakeCore();
   await handleMessage(bot.registry, fakeMessage('/tz +05:99'), { ...core, bot });
   assert.match(String(api.sent().at(-1)?.text), /Usage/);
   assert.equal(db.statements.some(({ sql }) => /INSERT INTO lab_|UPDATE users SET tz_offset/.test(sql)), false);

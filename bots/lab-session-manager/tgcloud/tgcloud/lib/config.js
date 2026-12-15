@@ -87,7 +87,7 @@ export const commands = {
         throw new UserError('Usage: /remind 09:30 tea — the time is in your zone (set it with /tz).');
       }
       const text = m[3].trim();
-      if (hasStudentData(text)) throw new UserError('Remove student numbers and grades from the reminder text.');
+      if (hasStudentData(text)) throw new UserError('Remove student numbers or grades from the reminder text.');
       const tz = await tzOf(userId);
       const now = nowSec();
       const dueAt = nextDueAt(now, tz, Number(m[1]), Number(m[2]));
@@ -174,7 +174,7 @@ export const commands = {
       if (!m) return reply('Usage: /session <code> <title>  (open for 2 hours) · /session close <code>');
       const code = m[1].toLowerCase();
       const title = m[2].trim();
-      if (hasStudentData(title)) throw new UserError('Remove student numbers and grades from the session title.');
+      if (hasStudentData(title)) throw new UserError('Remove student numbers or grades from the session title.');
       const ok = await createSession(code, title);
       if (!ok) throw new UserError('A session with that code already exists.');
       const closes = nowSec() + SESSION_DURATION_SEC;

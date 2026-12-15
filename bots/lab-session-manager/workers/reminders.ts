@@ -11,7 +11,6 @@ import {
   defineTask, log, nowSec, TelegramError,
   type BotContext, type TaskContext,
 } from '@workers-lab/engine';
-import { hasStudentData } from './student-data';
 
 /** `/remind 09:30 çay` → { hour: 9, minute: 30, text: 'çay' }. Times are the user's local clock. */
 export function parseLocalRemind(args: string): { hour: number; minute: number; text: string } | null {
@@ -19,9 +18,8 @@ export function parseLocalRemind(args: string): { hour: number; minute: number; 
   if (!m) return null;
   const hour = Number(m[1]);
   const minute = Number(m[2]);
-  const text = m[3]!.trim();
-  if (hour > 23 || minute > 59 || hasStudentData(text)) return null;
-  return { hour, minute, text };
+  if (hour > 23 || minute > 59) return null;
+  return { hour, minute, text: m[3]!.trim() };
 }
 
 /**

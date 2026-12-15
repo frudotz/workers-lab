@@ -83,7 +83,8 @@ Every table on both platforms, and what `/forget` does to it (see `bot.json → 
 | engine core (Workers) | users (incl. `tz_offset`), profiles, events, sessions, counters, locks, web_sessions, web_identities, link_codes, seen_updates | user records and per-user counters are deleted |
 | tgcloud cache / KV | one-minute request counters, configured admin IDs and app URL | request counters are deleted |
 
-The reminder and session commands reject common student-number and grade patterns in their text.
+The reminder and session commands reject labeled student numbers and explicit grade entries such
+as `not: 85` or `grade=90`. Ordinary dates, amounts and short numbers are accepted.
 The quiz score is computed at read time. Session summaries carry aggregate counts.
 
 ## Threat model & security controls

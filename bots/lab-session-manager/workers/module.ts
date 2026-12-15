@@ -22,6 +22,7 @@ import {
 } from '@workers-lab/engine';
 import { en, tr } from './locales';
 import { forgetConfirmed, labDeletions } from './privacy';
+import { hasStudentData } from './student-data';
 import {
   QUIZ_QUESTIONS, choiceText, findQuestion, publicQuestions, questionText, scoreAnswers, type AnswerRow,
 } from './quiz';
@@ -125,6 +126,7 @@ const remindCommand: CommandHandler = async (c, cmd) => {
   if (!c.userId || c.chatId === null) return c.reply(c.t('remind_usage'));
   const p = parseLocalRemind(cmd.args);
   if (!p) return c.reply(c.t('remind_usage'));
+  if (hasStudentData(p.text)) throw new UserError(c.t('remind_student_data'));
   const tz = c.user?.tz_offset ?? 0; // set by the engine's /tz, minutes east of UTC
   const dueAt = nextDueAt(nowSec(), tz, p.hour, p.minute);
   await createReminder(c.env.DB, { userId: c.userId, chatId: c.chatId, text: p.text, dueAt });
@@ -163,6 +165,7 @@ const sessionCommand: CommandHandler = async (c, cmd) => {
   }
   const p = parseNewSession(args);
   if (!p) return c.reply(c.t('session_usage'));
+  if (hasStudentData(p.title)) throw new UserError(c.t('session_student_data'));
   const now = nowSec();
   try {
     await createSession(c.env.DB, { ...p, opensAt: now, closesAt: now + SESSION_DURATION_SEC });

@@ -9,7 +9,6 @@ import {
   type BotContext, type TaskContext,
 } from '@workers-lab/engine';
 import { QUIZ_QUESTIONS } from './quiz';
-import { hasStudentData } from './student-data';
 
 export const SESSION_DURATION_SEC = 2 * 3_600;
 /** The code fragment without anchors, so other patterns can embed it. */
@@ -28,8 +27,7 @@ export interface SessionRow {
 export function parseNewSession(args: string): { code: string; title: string } | null {
   const m = new RegExp(`^(${CODE})\\s+(\\S.{1,99})$`, 'i').exec(args.trim());
   if (!m) return null;
-  const title = m[2]!.trim();
-  return hasStudentData(title) ? null : { code: m[1]!.toLowerCase(), title };
+  return { code: m[1]!.toLowerCase(), title: m[2]!.trim() };
 }
 
 export async function createSession(

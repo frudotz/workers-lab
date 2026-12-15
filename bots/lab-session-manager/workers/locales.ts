@@ -1,6 +1,8 @@
 /** tr/en texts for lab-session-manager. Engine keys (admins_only, slow_down, …) come from basics. */
 export const tr = {
   lab_forget_failed: 'Verilerin tamamı silinemedi. /forget komutunu yeniden dene.',
+  remind_student_data: 'Hatırlatıcı metnindeki öğrenci numarasını veya not bilgisini kaldır.',
+  session_student_data: 'Oturum başlığındaki öğrenci numarasını veya not bilgisini kaldır.',
   remind_usage: 'Kullanım: /remind 09:30 çay  — saat senin saat diliminde (/tz ile ayarla)',
   remind_ok: 'Tamam, hatırlatırım:',
   reminders_none: 'Bekleyen hatırlatıcın yok.',
@@ -33,6 +35,8 @@ export const tr = {
 
 export const en = {
   lab_forget_failed: 'Could not delete all your data. Please try /forget again.',
+  remind_student_data: 'Remove student numbers or grades from the reminder text.',
+  session_student_data: 'Remove student numbers or grades from the session title.',
   remind_usage: 'Usage: /remind 09:30 tea  — the time is in your zone (set it with /tz)',
   remind_ok: 'OK, I will remind you at:',
   reminders_none: 'You have no pending reminders.',

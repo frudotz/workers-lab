@@ -4,8 +4,8 @@
  * window closes. Sessions hold no personal data; /forget deletes the user rows (see config.js).
  */
 import { db } from 'sdk';
-import { asc, desc, eq, gt } from 'sdk/db';
-import { labCheckins, labQuizAnswers, labSessions } from '../schema.js';
+import { desc, eq } from 'sdk/db';
+import { labCheckins, labSessions } from '../schema.js';
 import { escapeHtml } from './engine/format.js';
 import { formatUtcClock } from './tz.js';
 import { QUESTIONS } from './quiz.js';
@@ -17,18 +17,15 @@ export const SESSION_CODE_RE = new RegExp(`^${CODE}$`);
 export const SESSION_CLOSE_RE = new RegExp(`^close\\s+(${CODE})$`, 'i');
 export const SESSION_NEW_RE = new RegExp(`^(${CODE})\\s+(\\S.{1,99})$`, 'i');
 export const nowSec = () => Math.floor(Date.now() / 1000);
+// Existing sessions predate session_id. Their unique code and original creation time identify them.
+export const SESSION_ID_SQL = "COALESCE(s.session_id, s.code || ':' || s.created_at)";
+const sessionFields = "s.code, s.title, s.opens_at AS opensAt, s.closes_at AS closesAt";
 
 export async function openSessions(limit = 5) {
   const now = nowSec();
-  const rows = await db.select().from(labSessions).where(gt(labSessions.closesAt, now)).orderBy(asc(labSessions.closesAt)).limit(100).all();
-  return rows.filter((s) => s.opensAt <= now).slice(0, limit);
-}
-
-/** Fail closed: an unknown code and a closed window look the same to the caller. */
-export async function findOpenSession(code) {
-  const now = nowSec();
-  const s = await db.select().from(labSessions).where(eq(labSessions.code, code)).get();
-  return s && s.opensAt <= now && s.closesAt > now ? s : null;
+  return db.all(`SELECT ${sessionFields} FROM lab_sessions s
+                 WHERE s.opens_at <= :now AND s.closes_at > :now ORDER BY s.closes_at LIMIT :limit`,
+    { ':now': now, ':limit': limit });
 }
 
 export async function recentSessions(limit = 5) {
@@ -36,30 +33,38 @@ export async function recentSessions(limit = 5) {
 }
 
 export async function createSession(code, title) {
-  if (await db.select().from(labSessions).where(eq(labSessions.code, code)).get()) return false;
   const now = nowSec();
-  await db.insert(labSessions).values({ code, title, opensAt: now, closesAt: now + SESSION_DURATION_SEC, createdAt: now }).run();
-  return true;
+  const { rowsAffected } = await db.run(`
+    INSERT INTO lab_sessions (code, session_id, title, opens_at, closes_at, created_at)
+    VALUES (:code, lower(hex(randomblob(16))), :title, :now, :closesAt, :now)
+    ON CONFLICT (code) DO NOTHING`,
+  { ':code': code, ':title': title, ':now': now, ':closesAt': now + SESSION_DURATION_SEC });
+  return rowsAffected > 0;
 }
 
 export async function closeSession(code) {
-  const s = await db.select().from(labSessions).where(eq(labSessions.code, code)).get();
-  if (!s) return null;
-  const closesAt = nowSec();
-  // There is no UPDATE in the query builder we use: close by upserting the same code.
-  await db.insert(labSessions).values({ code: s.code, title: s.title, opensAt: s.opensAt, closesAt, createdAt: s.createdAt })
-    .onConflictDoUpdate({ target: labSessions.code, set: { closesAt } }).run();
-  return { ...s, closesAt };
+  const { rows } = await db.run(`
+    UPDATE lab_sessions SET closes_at = min(closes_at, :now) WHERE code = :code
+    RETURNING code, title, opens_at AS opensAt, closes_at AS closesAt`, { ':now': nowSec(), ':code': code });
+  return rows[0] ?? null;
 }
 
-/** Opt-in check-in; `already: true` when this user had checked in before. */
+/** The open-window predicate and the first check-in write run in the same SQL statement. */
 export async function checkIn(userId, code) {
-  const session = await findOpenSession(code);
-  if (!session) return null;
-  const mine = await db.select().from(labCheckins).where(eq(labCheckins.userId, userId)).all();
-  const already = mine.some((c) => c.sessionCode === code);
-  if (!already) await db.insert(labCheckins).values({ userId, sessionCode: code, checkedInAt: nowSec() }).run();
-  return { already, session };
+  const params = { ':userId': userId, ':code': code };
+  const { rows } = await db.run(`
+    INSERT INTO lab_checkins (user_id, session_code, checked_in_at)
+    SELECT :userId, code, unixepoch() FROM lab_sessions
+    WHERE code = :code AND opens_at <= unixepoch() AND closes_at > unixepoch()
+    ON CONFLICT (user_id, session_code) DO NOTHING
+    RETURNING session_code AS code,
+      (SELECT title FROM lab_sessions WHERE code = :code) AS title,
+      (SELECT closes_at FROM lab_sessions WHERE code = :code) AS closesAt`, params);
+  if (rows.length) return { already: false, session: rows[0] };
+  const session = await db.get(`SELECT ${sessionFields} FROM lab_sessions s
+    JOIN lab_checkins c ON c.session_code = s.code AND c.user_id = :userId
+    WHERE s.code = :code AND s.opens_at <= unixepoch() AND s.closes_at > unixepoch()`, params);
+  return session ? { already: true, session } : null;
 }
 
 export async function checkedInCodes(userId) {
@@ -67,12 +72,17 @@ export async function checkedInCodes(userId) {
   return rows.map((r) => r.sessionCode);
 }
 
-export async function sessionStats(code) {
-  const s = await db.select().from(labSessions).where(eq(labSessions.code, code)).get();
-  if (!s) return null;
-  const checkins = (await db.select().from(labCheckins).where(eq(labCheckins.sessionCode, code)).all()).length;
-  const quizUsers = new Set((await db.select().from(labQuizAnswers).all()).map((a) => a.userId)).size;
-  return { session: s, checkins, quizUsers, quizTotal: QUESTIONS.length };
+export async function sessionStats(code, sessionId = null) {
+  const row = await db.get(`SELECT ${sessionFields},
+    (SELECT COUNT(*) FROM lab_checkins WHERE session_code = s.code) AS checkins,
+    (SELECT COUNT(DISTINCT user_id) FROM lab_quiz_answers) AS quizUsers
+    FROM lab_sessions s
+    WHERE (:code IS NULL OR s.code = :code)
+      AND (:sessionId IS NULL OR (${SESSION_ID_SQL} = :sessionId AND s.closes_at <= unixepoch()))`,
+  { ':code': code, ':sessionId': sessionId });
+  if (!row) return null;
+  const { checkins, quizUsers, ...session } = row;
+  return { session, checkins, quizUsers, quizTotal: QUESTIONS.length };
 }
 
 /** Counts only — a summary never names or ranks participants. */

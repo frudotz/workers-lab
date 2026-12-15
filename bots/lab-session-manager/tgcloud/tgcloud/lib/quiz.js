@@ -1,3 +1,17 @@
+import { db } from 'sdk';
+import { eq } from 'sdk/db';
+import { labQuizAnswers } from '../schema.js';
+
+export const answersOf = (userId) => db.select().from(labQuizAnswers).where(eq(labQuizAnswers.userId, userId)).all();
+
+export async function recordAnswer(userId, questionId, choice) {
+  const { rowsAffected } = await db.run(`
+    INSERT INTO lab_quiz_answers (user_id, question_id, choice, answered_at)
+    VALUES (:userId, :questionId, :choice, unixepoch())
+    ON CONFLICT (user_id, question_id) DO NOTHING`, { ':userId': userId, ':questionId': questionId, ':choice': choice });
+  return rowsAffected > 0;
+}
+
 /**
  * The lab knowledge check (tgcloud half): the same three fixed questions as the Workers half.
  * Only the chosen option is ever stored; a score is computed on the fly — no grades anywhere.

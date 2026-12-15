@@ -11,6 +11,7 @@ import {
   defineTask, log, nowSec, TelegramError,
   type BotContext, type TaskContext,
 } from '@workers-lab/engine';
+import { hasStudentData } from './student-data';
 
 /** `/remind 09:30 çay` → { hour: 9, minute: 30, text: 'çay' }. Times are the user's local clock. */
 export function parseLocalRemind(args: string): { hour: number; minute: number; text: string } | null {
@@ -18,8 +19,9 @@ export function parseLocalRemind(args: string): { hour: number; minute: number; 
   if (!m) return null;
   const hour = Number(m[1]);
   const minute = Number(m[2]);
-  if (hour > 23 || minute > 59) return null;
-  return { hour, minute, text: m[3]!.trim() };
+  const text = m[3]!.trim();
+  if (hour > 23 || minute > 59 || hasStudentData(text)) return null;
+  return { hour, minute, text };
 }
 
 /**
@@ -61,15 +63,18 @@ export async function cancelReminder(db: D1Database, userId: number, id: number)
 
 /**
  * The minute sweep's reminder half: claim (queued_at) what is due within the next minute and queue it
- * for its exact second. Two claims of the same row cannot happen, so no reminder is sent twice.
+ * for its exact second. The enqueue lease expires if the queue loses or refuses a task.
  */
 export async function dispatchDueReminders(c: BotContext): Promise<void> {
   const now = nowSec();
   const { results } = await c.env.DB
     .prepare(`UPDATE lab_reminders SET queued_at = ?
-              WHERE id IN (SELECT id FROM lab_reminders WHERE sent_at IS NULL AND queued_at IS NULL AND due_at <= ? LIMIT 100)
-              RETURNING id, due_at`)
-    .bind(now, now + 60)
+              WHERE id IN (
+                SELECT id FROM lab_reminders WHERE sent_at IS NULL AND (queued_at IS NULL OR queued_at <= ?)
+                  AND due_at <= ? AND (retry_at IS NULL OR retry_at <= ?)
+                ORDER BY due_at LIMIT 100
+              ) RETURNING id, due_at`)
+    .bind(now, now - 5 * 60, now + 60, now)
     .all<{ id: number; due_at: number }>();
   await Promise.all(results.map((r) => c.enqueue('sendReminder', { reminderId: r.id }, { delay: Math.max(0, r.due_at - now) })));
   if (results.length) log('info', 'lab reminders queued', { count: results.length });
@@ -78,17 +83,19 @@ export async function dispatchDueReminders(c: BotContext): Promise<void> {
 /** Claims the row (sent_at), then sends it. Two runs for the same id cannot both send. */
 export const sendReminder = defineTask<{ reminderId: number }, TaskContext>('sendReminder', async ({ reminderId }, c) => {
   const row = await c.env.DB
-    .prepare('UPDATE lab_reminders SET sent_at = ? WHERE id = ? AND sent_at IS NULL RETURNING user_id, chat_id, text')
+    .prepare(`UPDATE lab_reminders SET sent_at = ?1
+      WHERE id = ?2 AND sent_at IS NULL AND due_at <= ?1 AND (retry_at IS NULL OR retry_at <= ?1)
+      RETURNING chat_id, text`)
     .bind(nowSec(), reminderId)
-    .first<{ user_id: number; chat_id: number; text: string }>();
+    .first<{ chat_id: number; text: string }>();
   if (!row) return; // already sent, or deleted by /forget or the cancel button
 
   try {
     await c.api.sendMessage({ chat_id: row.chat_id, text: `⏰ ${row.text}` });
   } catch (err) {
-    if (err instanceof TelegramError && err.retryAfter) {
-      // flood control: unclaim and try again after the wait
-      await c.env.DB.prepare('UPDATE lab_reminders SET sent_at = NULL WHERE id = ?').bind(reminderId).run();
+    if (err instanceof TelegramError && err.code === 429 && err.retryAfter && err.retryAfter > 0) {
+      await c.env.DB.prepare('UPDATE lab_reminders SET sent_at = NULL, queued_at = NULL, retry_at = ? WHERE id = ?')
+        .bind(nowSec() + err.retryAfter, reminderId).run();
       await c.enqueue('sendReminder', { reminderId }, { delay: err.retryAfter });
       return;
     }

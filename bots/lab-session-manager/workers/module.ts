@@ -16,11 +16,12 @@
  * stores only the chosen option (the score is derived on read); /forget deletes every user row.
  */
 import {
-  defineEndpoint, defineModule, escapeHtml, formatLocalClock, formatUtcClock, guarded, nowSec,
+  defineEndpoint, defineModule, escapeHtml, formatLocalClock, formatOffset, formatUtcClock, guarded, HttpError, log, nowSec, rateLimit,
   ownerOnly, UserError,
   type BotContext, type CallbackHandler, type CommandHandler, type EndpointContext,
 } from '@workers-lab/engine';
 import { en, tr } from './locales';
+import { forgetConfirmed, labDeletions } from './privacy';
 import {
   QUIZ_QUESTIONS, choiceText, findQuestion, publicQuestions, questionText, scoreAnswers, type AnswerRow,
 } from './quiz';
@@ -75,10 +76,10 @@ const quizCommand: CommandHandler = async (c) => {
 /** quiz:<questionId>:<choice> — malformed data is refused (fail closed), never recorded. */
 const quizCallback: CallbackHandler = async (c, { rest }) => {
   if (!c.userId) return c.answer();
-  const [qid = '', raw = ''] = rest.split(':');
+  const [qid = '', raw = '', extra] = rest.split(':');
   const q = findQuestion(qid);
   const choice = Number(raw);
-  if (!q || !Number.isInteger(choice) || choice < 0 || choice >= q.choices.length) {
+  if (!q || extra !== undefined || !/^\d$/.test(raw) || choice >= q.choices.length) {
     return c.answer(c.t('quiz_bad'), { show_alert: true });
   }
   const first = await recordAnswer(c.env.DB, c.userId, q.id, choice);
@@ -199,13 +200,24 @@ const summaryCommand: CommandHandler = async (c, cmd) => {
 
 /** Every minute: dispatch reminders due within the next minute and summaries of just-closed sessions. */
 export async function minuteSweep(c: BotContext): Promise<void> {
-  await dispatchDueReminders(c);
+  try {
+    await dispatchDueReminders(c);
+  } catch {
+    log('warn', 'Lab reminder dispatch failed');
+  }
   await dispatchSessionSummaries(c);
 }
 
 // ---------- Mini App endpoints (identity = verified initData, never the request body) ----------
 
+async function limitMiniApp(c: EndpointContext): Promise<void> {
+  if (!await rateLimit(c.env.DB, `lab-app:${c.user.id}`, 20, 60)) {
+    throw new HttpError(429, 'Too many requests. Please wait a minute.', { 'retry-after': '60' });
+  }
+}
+
 export const sessionState = defineEndpoint('sessionState', async (_input: Record<string, unknown>, c: EndpointContext) => {
+  await limitMiniApp(c);
   const now = nowSec();
   const sessions = await openSessions(c.env.DB, now, 5);
   const rows = await answeredRows(c.env.DB, c.user.id);
@@ -219,11 +231,17 @@ export const sessionState = defineEndpoint('sessionState', async (_input: Record
 });
 
 export const checkinEndpoint = defineEndpoint('checkin', async (input: Record<string, unknown>, c: EndpointContext) => {
-  const code = typeof input.code === 'string' ? input.code.trim().toLowerCase() : '';
-  const resolved = code || ((await openSessions(c.env.DB, nowSec(), 5))[0]?.code ?? '');
-  if (!SESSION_CODE_RE.test(resolved)) throw new UserError('Session code required.');
-  const res = await checkIn(c.env.DB, c.user.id, resolved); // c.user.id: the initData-signed caller
-  if (!res) throw new UserError('No open session with that code.');
+  await limitMiniApp(c);
+  if (input.code !== undefined && typeof input.code !== 'string') throw new HttpError(400, 'Session code required.');
+  let code = input.code?.trim().toLowerCase() ?? '';
+  if (!code) {
+    const open = await openSessions(c.env.DB, nowSec(), 2);
+    if (open.length !== 1) throw new HttpError(400, 'Select an open session explicitly.');
+    code = open[0]!.code;
+  }
+  if (!SESSION_CODE_RE.test(code)) throw new HttpError(400, 'Session code required.');
+  const res = await checkIn(c.env.DB, c.user.id, code);
+  if (!res) throw new HttpError(400, 'No open session with that code.');
   return {
     ok: true,
     already: res.already,
@@ -232,10 +250,11 @@ export const checkinEndpoint = defineEndpoint('checkin', async (input: Record<st
 });
 
 export const quizAnswerEndpoint = defineEndpoint('quizAnswer', async (input: Record<string, unknown>, c: EndpointContext) => {
-  const q = findQuestion(String(input.questionId ?? ''));
-  const choice = Number(input.choice);
-  if (!q || !Number.isInteger(choice) || choice < 0 || choice >= q.choices.length) {
-    throw new UserError('Invalid question or choice.');
+  await limitMiniApp(c);
+  const q = typeof input.questionId === 'string' ? findQuestion(input.questionId) : undefined;
+  const choice = input.choice;
+  if (!q || typeof choice !== 'number' || !Number.isInteger(choice) || choice < 0 || choice >= q.choices.length) {
+    throw new HttpError(400, 'Invalid question or choice.');
   }
   const first = await recordAnswer(c.env.DB, c.user.id, q.id, choice); // c.user.id, not input
   const score = scoreAnswers(await answeredRows(c.env.DB, c.user.id));
@@ -257,7 +276,17 @@ export default defineModule({
   ],
   locales: { tr, en },
   register(r) {
-    r.onCommand('checkin', checkinCommand)
+    // The engine supplies /tz and the /forget prompt. Guard the former and own the delete confirmation.
+    const engineTz = r.getCommand('tz');
+    if (engineTz) r.onCommand('tz', async (c, cmd) => {
+      const minutes = /^(?:utc|gmt)?\s*[+-]\s*\d{1,2}:?(\d{2})$/i.exec(cmd.args.trim())?.[1];
+      if (minutes && Number(minutes) > 59) {
+        return c.reply(escapeHtml(c.t('tz_usage', { current: formatOffset(c.user?.tz_offset ?? 0) })));
+      }
+      return engineTz(c, cmd);
+    });
+    r.onCallback('forget:yes', forgetConfirmed)
+      .onCommand('checkin', checkinCommand)
       .onCommand('quiz', quizCommand)
       .onCommand('remind', remindCommand)
       .onCommand('reminders', remindersCommand)
@@ -275,16 +304,16 @@ export default defineModule({
     en: 'Your lab check-ins (session code + time), knowledge-check answers (only the option you chose; no score or grade is kept) and your reminder texts. /forget deletes all of your rows in those three tables.',
   },
   async forget(db, userId) {
-    await db.batch([
-      db.prepare('DELETE FROM lab_checkins WHERE user_id = ?').bind(userId),
-      db.prepare('DELETE FROM lab_quiz_answers WHERE user_id = ?').bind(userId),
-      db.prepare('DELETE FROM lab_reminders WHERE user_id = ?').bind(userId),
-    ]);
+    await db.batch(labDeletions(db, userId));
   },
   async cleanup(c) {
     const now = nowSec();
     const rem = await c.env.DB.prepare('DELETE FROM lab_reminders WHERE sent_at IS NOT NULL AND sent_at < ?').bind(now - 30 * 86_400).run();
-    const old = await c.env.DB.prepare('DELETE FROM lab_sessions WHERE closes_at < ?').bind(now - 90 * 86_400).run();
-    return { reminders: rem.meta.changes, sessions: old.meta.changes };
+    const cutoff = now - 90 * 86_400;
+    const [, old] = await c.env.DB.batch([
+      c.env.DB.prepare('DELETE FROM lab_checkins WHERE session_code IN (SELECT code FROM lab_sessions WHERE closes_at < ?)').bind(cutoff),
+      c.env.DB.prepare('DELETE FROM lab_sessions WHERE closes_at < ?').bind(cutoff),
+    ]);
+    return { reminders: rem.meta.changes, sessions: old?.meta.changes ?? 0 };
   },
 });

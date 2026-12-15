@@ -1,9 +1,10 @@
 import { beforeEach, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { db, kv, queued, reset, sent } from '../../../../workers-engine-tgcloud/testing/register.mjs';
+import { cache, calls, db, EndpointError, kv, onSend, queued, reset, sent, tasks } from './sqlite-sdk.mjs';
 
 const { bot } = await import('../tgcloud/lib/config.js');
+const { checkIn, closeSession, createSession } = await import('../tgcloud/lib/sessions.js');
 const { QUESTIONS } = await import('../tgcloud/lib/quiz.js');
 const { formatLocalClock, nextDueAt, parseOffset } = await import('../tgcloud/lib/tz.js');
 const {
@@ -34,6 +35,7 @@ test('tz: the same local 09:30 is a different UTC instant in every time zone', (
   assert.equal(parseOffset('-5'), -300);
   assert.equal(parseOffset('+05:30'), 330);
   assert.equal(parseOffset('istanbul'), null);
+  assert.equal(parseOffset('+05:99'), null);
   assert.equal(formatLocalClock(now + 81_000, 180).includes('09:30'), true);
 });
 
@@ -50,6 +52,7 @@ test('remind: /tz sets the zone, /remind stores the UTC due time and queues a pr
   const reminders = await rows(labReminders);
   assert.equal(reminders.length, 1);
   assert.equal(reminders[0].text, 'çay');
+  assert.match(reminders[0].id, /^[a-f0-9]{32}$/);
   assert.equal(reminders[0].dueAt, 1_800_000_000 + 81_000); // 09:30 UTC+3 = 06:30 UTC
   assert.deepEqual(queued, [{ name: 'sendReminder', input: { id: reminders[0].id }, options: { delay: 81_000 } }]);
   assert.match(sent().at(-1).text, /09:30 \(UTC\+3\)/);
@@ -68,7 +71,7 @@ test('remind: bad input is refused with a usage message', async () => {
 
 test('sendReminder: sends the text escaped, deletes the row, and a rerun does nothing', async () => {
   await db.insert(labReminders).values({ id: 'r1', userId: 42, chatId: 42, text: '<b>çay</b>', dueAt: 1, createdAt: 1 }).run();
-  await sendReminder({ id: 'r1' });
+  await Promise.all([sendReminder({ id: 'r1' }), sendReminder({ id: 'r1' })]);
   assert.equal(sent()[0].text, '⏰ &lt;b&gt;çay&lt;/b&gt;'); // user text is data, never markup
   assert.equal(await db.$count(labReminders), 0);
 
@@ -150,11 +153,12 @@ test('sweep: re-enqueues overdue reminders only, and queues summaries for closed
     { code: 'open', title: 'T', opensAt: now - 10, closesAt: now + 3600, createdAt: now },
   ]).run();
   await db.insert(labSummaries).values({ code: 'done', sentAt: now }).run();
+  await kv.set('admin:ids', [7]);
 
   await sweep();
   assert.deepEqual(queued, [
     { name: 'sendReminder', input: { id: 'late' }, options: undefined },
-    { name: 'sendSummary', input: { code: 'old' }, options: undefined },
+    { name: 'sendSummary', input: { sessionId: `old:${now}` }, options: undefined },
   ]);
 });
 
@@ -184,12 +188,12 @@ test('sendSummary: sends the counts to the admins and logs it once', async () =>
   await db.insert(labQuizAnswers).values({ userId: 1, questionId: 'dmz-purpose', choice: 1, answeredAt: now }).run();
   await kv.set('admin:ids', [7, 8]);
 
-  await sendSummary({ code: 'lab1' });
+  await sendSummary({ sessionId: `lab1:${now}` });
   assert.deepEqual(sent().map((m) => m.chat_id), [7, 8]);
   assert.match(sent()[0].text, /2/); // two check-ins, counts only
-  assert.equal(await db.$count(labSummaries), 1);
+  assert.equal(await db.$count(labSummaries), 2);
 
-  await sendSummary({ code: 'lab1' }); // logged already: silent
+  await sendSummary({ sessionId: `lab1:${now}` }); // logged already: silent
   assert.equal(sent().length, 2);
 });
 
@@ -207,7 +211,11 @@ test('forget: the confirmation button deletes every user row, shared sessions st
   assert.match(sent()[0].text, /delete/i); // asks first: nothing is gone yet
   assert.equal(await db.$count(labCheckins), 1);
 
+  await cache.set('rl:app:42', 1);
+  await cache.set('rl:msg:43', 1);
   await bot.callbackQuery({ id: 'q', data: 'forget:confirm', from: { id: 42 } });
+  for (const scope of ['msg', 'cb', 'app']) assert.equal(await cache.get(`rl:${scope}:42`), null);
+  assert.equal(await cache.get('rl:msg:43'), 1);
   assert.equal(await db.$count(labCheckins), 0);
   assert.equal(await db.$count(labQuizAnswers), 0);
   assert.equal(await db.$count(labReminders), 0);
@@ -252,4 +260,151 @@ test('privacy proof: no student numbers and no grade-like column on either platf
     .replace(/--[^\n]*/g, '');
   assert.doesNotMatch(sql, /student|öğrenci|ogrenci|grade|score|puan|nota/i);
   assert.match(sql, /lab_quiz_answers \([\s\S]*?choice\s+INTEGER/);
+});
+
+
+test('concurrent chat and Mini App writes keep exactly one check-in and one quiz answer', async () => {
+  await createSession('lab1', 'Firewall basics');
+  const ctx = { initData: { user: { id: 42 } } };
+  await Promise.all([bot.message(msg('/checkin lab1')), checkinEndpoint({ code: 'lab1' }, ctx)]);
+  assert.equal(await db.$count(labCheckins), 1);
+  const checkins = await Promise.all([checkIn(43, 'lab1'), checkIn(43, 'lab1')]);
+  assert.deepEqual(checkins.map((r) => r.already), [false, true]);
+  await closeSession('lab1');
+  assert.equal(await checkIn(44, 'lab1'), null);
+  assert.equal(await db.$count(labCheckins), 2);
+
+  await Promise.all([
+    bot.callbackQuery(cb('quiz:dmz-purpose:1')),
+    quizAnswerEndpoint({ questionId: 'dmz-purpose', choice: 0 }, ctx),
+  ]);
+  assert.equal(await db.$count(labQuizAnswers), 1);
+  await assert.rejects(db.run(`INSERT INTO lab_quiz_answers VALUES (42, 'dmz-purpose', 2, 0)`), /UNIQUE/);
+  await assert.rejects(db.run(`INSERT INTO lab_checkins VALUES (42, 'lab1', 0)`), /UNIQUE/);
+});
+
+test('summary claims per recipient, honors retry time, and only retries the 429 recipient', async () => {
+  const now = Math.floor(Date.now() / 1000);
+  await db.insert(labSessions).values({ code: 'lab1', sessionId: 'instance', title: 'Basics',
+    createdAt: now - 100, opensAt: now - 100, closesAt: now - 10 }).run();
+  await kv.set('admin:ids', [7, 8, 7]);
+  const attempted = [];
+  onSend(({ chat_id }) => {
+    attempted.push(chat_id);
+    if (chat_id === 8 && attempted.filter((id) => id === 8).length === 1) {
+      throw Object.assign(new Error('Flood control'), { code: 429, parameters: { retry_after: 60 } });
+    }
+  });
+  const input = { sessionId: 'instance' };
+  await Promise.all([sendSummary(input), sendSummary(input)]);
+  assert.deepEqual(attempted, [7, 8]);
+  assert.deepEqual(queued, [{ name: 'sendSummary', input: { ...input, recipientId: 8 }, options: { delay: 60 } }]);
+  await sendSummary(queued[0].input);
+  assert.deepEqual(attempted, [7, 8]);
+  await db.run('UPDATE lab_summaries SET retry_at = 1 WHERE recipient_id = 8');
+  await Promise.all([sendSummary(queued[0].input), sendSummary(queued[0].input)]);
+  assert.deepEqual(attempted, [7, 8, 8]);
+  assert.deepEqual(sent().map((m) => m.chat_id), [7, 8]);
+});
+
+test('reminder 429 persists its wait, recovers after a rejected enqueue, and uses an opaque key', async () => {
+  await db.insert(labReminders).values({ id: '42:1', userId: 42, chatId: 42, text: 'Break', dueAt: 1, createdAt: 1 }).run();
+  let attempts = 0;
+  onSend(() => {
+    if (++attempts === 1) throw Object.assign(new Error('Flood control'), { code: 429, parameters: { retry_after: 60 } });
+  });
+  const enqueue = tasks.enqueue;
+  tasks.enqueue = async () => { throw new Error('Queue unavailable'); };
+  try {
+    await assert.rejects(sendReminder({ id: '42:1' }), /Queue unavailable/);
+  } finally {
+    tasks.enqueue = enqueue;
+  }
+  const [reminder] = await rows(labReminders);
+  assert.match(reminder.id, /^[a-f0-9]{32}$/);
+  await sendReminder({ id: reminder.id });
+  assert.equal(attempts, 1);
+  await db.run('UPDATE lab_reminders SET retry_at = 1');
+  await sweep();
+  assert.deepEqual(queued.map((job) => job.input), [{ id: reminder.id }]);
+  await sendReminder(queued[0].input);
+  assert.equal(sent().length, 1);
+});
+
+test('sweep shares 10 enqueues, and reusing a retained-out code sends the new summary', async () => {
+  const now = Math.floor(Date.now() / 1000);
+  await kv.set('admin:ids', [7]);
+  await db.insert(labSessions).values({ code: 'reuse', sessionId: 'old-instance', title: 'Old',
+    createdAt: 1, opensAt: 1, closesAt: 2 }).run();
+  await db.insert(labSummaries).values([
+    { code: 'old-instance:7', sessionId: 'old-instance', recipientId: 7, sentAt: 2 },
+    { code: 'reuse', sentAt: now },
+  ]).run();
+  await sweep();
+  assert.equal(await db.$count(labSessions), 0);
+  assert.deepEqual((await rows(labSummaries)).map((row) => row.code), ['reuse']);
+  await createSession('reuse', 'New');
+  await closeSession('reuse');
+  const [session] = await rows(labSessions);
+  await sendSummary({ sessionId: 'old-instance' });
+  await sendSummary({ sessionId: session.sessionId });
+  assert.match(sent()[0].text, /New/);
+  for (let i = 0; i < 10; i++) {
+    await db.insert(labReminders).values({ id: `r${i}`, userId: i + 1, chatId: 42, text: 'Break', dueAt: 1, createdAt: 1 }).run();
+    await db.insert(labSessions).values({ code: `s${i}`, title: 'Lab', createdAt: now - 200,
+      opensAt: now - 200, closesAt: now - 100 }).run();
+  }
+  await sweep();
+  assert.equal(queued.length, 10);
+  assert.equal(queued.filter((job) => job.name === 'sendSummary').length, 5);
+  assert.equal(queued.filter((job) => job.name === 'sendReminder').length, 5);
+});
+
+test('forget reports a rejected delete without success', async () => {
+  await db.insert(labCheckins).values({ userId: 42, sessionCode: 'lab1', checkedInAt: 1 }).run();
+  const remove = db.delete;
+  db.delete = () => ({ where: () => ({ run: async () => { throw new Error('Delete failed'); } }) });
+  try {
+    await bot.callbackQuery(cb('forget:confirm'));
+  } finally {
+    db.delete = remove;
+  }
+  assert.equal(await db.$count(labCheckins), 1);
+  assert.match(calls.at(-1)[1].text, /Could not delete/);
+});
+
+test('private data and invalid TZ minutes are refused before storage', async () => {
+  await kv.set('admin:ids', [42]);
+  await bot.message(msg('/session lab1 Öğrenci no: 1'));
+  await bot.message(msg('/remind 09:30 Grade: 95'));
+  await bot.message(msg('/tz +05:99'));
+  for (const table of [labSessions, labReminders, labSettings]) assert.equal(await db.$count(table), 0);
+});
+
+test('Mini App uses EndpointError for ambiguous check-ins, noninteger choices, and a shared per-user limit', async () => {
+  await createSession('lab1', 'First');
+  await createSession('lab2', 'Second');
+  const ctx = { initData: { user: { id: 42 } } };
+  await assert.rejects(checkinEndpoint({}, ctx), (error) => error instanceof EndpointError && /Select an open session/.test(error.message));
+  for (const choice of [null, '0', true, 0.5]) {
+    await assert.rejects(quizAnswerEndpoint({ questionId: 'dmz-purpose', choice }, ctx), EndpointError);
+  }
+  assert.equal(await db.$count(labCheckins), 0);
+  assert.equal(await db.$count(labQuizAnswers), 0);
+  assert.equal((await checkinEndpoint({ code: 'lab2' }, ctx)).session.code, 'lab2');
+  for (let i = 0; i < 14; i++) await sessionState({}, ctx);
+  await assert.rejects(checkinEndpoint({ code: 'lab1' }, ctx), EndpointError);
+  assert.equal((await sessionState({}, { initData: { user: { id: 43 } } })).sessions.length, 2);
+});
+
+test('upgrade removes legacy duplicates while preserving the first answer and check-in', async () => {
+  const { default: prepare } = await import('../tgcloud/tasks/prepareUniqueRows.js');
+  await db.run('DROP INDEX lab_checkins_user_session');
+  await db.run('DROP INDEX lab_quiz_user_question');
+  await db.run("INSERT INTO lab_checkins VALUES (42, 'lab1', 1), (42, 'lab1', 2)");
+  await db.run("INSERT INTO lab_quiz_answers VALUES (42, 'dmz-purpose', 1, 1), (42, 'dmz-purpose', 0, 2)");
+  await prepare();
+  await prepare();
+  assert.deepEqual((await rows(labCheckins)).map((row) => row.checkedInAt), [1]);
+  assert.deepEqual((await rows(labQuizAnswers)).map((row) => row.choice), [1]);
 });

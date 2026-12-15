@@ -1,29 +1,30 @@
-/**
- * Sends one closed session's summary to the admin ids (kv, written by the owner-run setup task).
- * The lab_summaries row is the "already sent" mark: the sweep re-queues a session until this task
- * logs it, so a lost task heals on the next sweep instead of being lost forever.
- */
-import { db, kv, tasks } from 'sdk';
-import { eq } from 'sdk/db';
-import { labSummaries } from '../schema.js';
-import { ADMIN_KEY, normalizeIds } from '../lib/engine/admin.js';
+import { db, tasks } from 'sdk';
 import { send } from '../lib/engine/bot.js';
-import { sessionStats, summaryText } from '../lib/sessions.js';
+import { nowSec, sessionStats, summaryText } from '../lib/sessions.js';
+import { claimSummary, pendingRecipients, summaryRecipients } from '../lib/summary-delivery.js';
 
-export default async function ({ code }) {
-  if (await db.select().from(labSummaries).where(eq(labSummaries.code, code)).get()) return;
-
-  const stats = await sessionStats(code);
+export default async function ({ sessionId, recipientId }) {
+  if (typeof sessionId !== 'string') return;
+  const admins = await summaryRecipients();
+  const recipients = recipientId === undefined ? admins : admins.filter((id) => id === recipientId);
+  if (!recipients.length) return;
+  const stats = await sessionStats(null, sessionId);
   if (!stats) return;
-  const admins = normalizeIds(await kv.get(ADMIN_KEY)); // kv read only; no per-request writes
-  for (const id of admins) {
+  const text = summaryText('tr', stats);
+
+  for (const { id } of await pendingRecipients(sessionId, recipients)) {
+    if (!await claimSummary(sessionId, id)) continue;
     try {
-      await send(id, summaryText('tr', stats));
-    } catch (e) {
-      const wait = e.parameters?.retry_after;
-      if (wait) return tasks.enqueue('sendSummary', { code }, { delay: wait });
-      console.warn('summary not delivered', e.code);
+      await send(id, text);
+    } catch (error) {
+      const wait = error.code === 429 ? error.parameters?.retry_after : 0;
+      if (Number.isInteger(wait) && wait > 0) {
+        await db.run('UPDATE lab_summaries SET retry_at = :retryAt WHERE code = :key',
+          { ':retryAt': nowSec() + wait, ':key': `${sessionId}:${id}` });
+        if (wait <= 86_400) await tasks.enqueue('sendSummary', { sessionId, recipientId: id }, { delay: wait });
+        return;
+      }
+      console.warn('Summary send failed', error.code);
     }
   }
-  await db.insert(labSummaries).values({ code, sentAt: Math.floor(Date.now() / 1000) }).run();
 }

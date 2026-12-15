@@ -8,7 +8,8 @@ import { fakeCore, fakeMessage, fakeCallback } from '../../../../workers-engine/
 import labBot, { checkinEndpoint, minuteSweep, quizAnswerEndpoint, sessionState } from '../module';
 import { QUIZ_QUESTIONS } from '../quiz';
 import { dispatchDueReminders, nextDueAt, parseLocalRemind, sendReminder } from '../reminders';
-import { sendSessionSummary, type SessionRow } from '../sessions';
+import { createSession, parseNewSession, sendSessionSummary, type SessionRow } from '../sessions';
+import { sqliteD1 } from './sqlite-d1';
 
 const bot = createBot([basics, labBot]);
 
@@ -29,7 +30,7 @@ function withLabData(core: BotContext, sessions: Record<string, SessionRow>): Bo
   const wrapped = {
     ...fake,
     prepare(sql: string) {
-      if (/FROM lab_sessions/.test(sql) && sql.includes('WHERE code = ?')) {
+      if (sql.startsWith('SELECT') && /FROM lab_sessions/.test(sql) && sql.includes('WHERE code = ?')) {
         return {
           bind: (...b: unknown[]) => ({
             first: async () => { record(sql, b); return sessions[b[0] as string] ?? null; },
@@ -121,101 +122,58 @@ test('reminders: /remind stores the next local occurrence for the /tz offset and
   assert.match(String(api.sent()[0]?.text), /09:30 \(UTC\+3\)/);
 });
 
-test('the single minute cron dispatches both due reminders and closed-session summaries', async () => {
-  const now = 1_800_000_000;
+const fixedNow = 1_800_000_000;
+const seedSession = async (db: D1Database, code: string, closesAt = fixedNow - 10) => {
+  await createSession(db, { code, title: 'Firewall basics', opensAt: fixedNow - 60, closesAt });
+  return (await db.prepare('SELECT session_id FROM lab_sessions WHERE code = ?').bind(code).first<{ session_id: string }>())!.session_id;
+};
+
+test('cron advances summaries despite a queue failure and reclaims reminders when the lease expires', async () => {
+  const { db, sqlite } = sqliteD1();
+  const sessionId = await seedSession(db, 'lab1');
+  sqlite.exec(`INSERT INTO lab_reminders (user_id, chat_id, text, due_at, created_at)
+    VALUES (42, 42, 'Break', ${fixedNow + 30}, ${fixedNow})`);
+  const { core } = fakeCore({ DB: db, ADMIN_CHAT_IDS: '42' });
   const enqueued: { name: string; input: unknown; delay?: number }[] = [];
-  const c = {
-    env: {
-      DB: {
-        prepare: (sql: string) => ({
-          bind: () => ({
-            all: async () => ({
-              results: /UPDATE lab_reminders/.test(sql)
-                ? [{ id: 7, due_at: now + 30 }, { id: 8, due_at: now + 45 }]
-                : /FROM lab_sessions/.test(sql)
-                  ? [{ code: 'lab1' }]
-                  : [],
-            }),
-          }),
-        }),
-      },
-    },
-    enqueue: async (name: string, input: unknown, opts?: { delay?: number }) => void enqueued.push({ name, input, delay: opts?.delay }),
-  } as unknown as BotContext;
-  await at(now, () => minuteSweep(c));
-  assert.deepEqual(enqueued, [
-    { name: 'sendReminder', input: { reminderId: 7 }, delay: 30 },
-    { name: 'sendReminder', input: { reminderId: 8 }, delay: 45 },
-    { name: 'sendSessionSummary', input: { code: 'lab1' }, delay: undefined },
-  ]);
+  let fail = true;
+  const c = { ...core, enqueue: async (name: string, input: unknown, opts?: { delay?: number }) => {
+    if (name === 'sendReminder' && fail) throw new Error('Queue refused reminder');
+    enqueued.push({ name, input, delay: opts?.delay });
+  } };
+  await at(fixedNow, () => minuteSweep(c));
+  assert.deepEqual(enqueued, [{ name: 'sendSessionSummary', input: { code: 'lab1', sessionId }, delay: undefined }]);
+  fail = false;
+  await at(fixedNow + 299, () => dispatchDueReminders(c));
+  assert.equal(enqueued.length, 1);
+  await at(fixedNow + 300, () => dispatchDueReminders(c));
+  assert.deepEqual(enqueued[1], { name: 'sendReminder', input: { reminderId: 1 }, delay: 0 });
+  sqlite.close();
 });
 
-test('reminders: the sweep claims only what is due within the minute (not sent, not queued)', async () => {
-  const seen: string[] = [];
-  const c = {
-    env: {
-      DB: {
-        prepare: (sql: string) => ({
-          bind: () => ({
-            all: async () => {
-              seen.push(sql);
-              return { results: [] };
-            },
-          }),
-        }),
-      },
-    },
-    enqueue: async () => {},
-  } as unknown as BotContext;
-  await at(1_800_000_000, () => dispatchDueReminders(c));
-  assert.ok(seen[0]!.includes('sent_at IS NULL AND queued_at IS NULL AND due_at <= ?'));
-  assert.ok(seen[0]!.includes('LIMIT 100'));
-});
-
-// ---------- the sendReminder task: at most once ----------
-
-test('sendReminder: claims, sends, and a second run for the same id cannot send again', async () => {
-  let row: unknown = { user_id: 42, chat_id: 42, text: 'çay' };
-  const sent: number[] = [];
-  const c = {
-    task: { name: 'sendReminder', enqueuedAt: 0, attempts: 0 },
-    env: { DB: { prepare: () => ({ bind: () => ({ first: async () => { const r = row; row = null; return r; } }) }) } },
-    api: { sendMessage: async (p: { chat_id: number }) => void sent.push(p.chat_id) },
-    enqueue: async () => {},
-  } as unknown as TaskContext;
-  await sendReminder({ reminderId: 1 }, c);
-  await sendReminder({ reminderId: 1 }, c);
-  assert.deepEqual(sent, [42]);
-});
-
-test('sendReminder: flood control unclaims the row and re-queues after the wait', async () => {
-  let row: unknown = { user_id: 42, chat_id: 42, text: 'çay' };
-  const unclaimed: unknown[][] = [];
-  const enqueued: { name: string; input: unknown; delay?: number }[] = [];
-  let refused = false;
-  const c = {
-    task: { name: 'sendReminder', enqueuedAt: 0, attempts: 0 },
-    env: {
-      DB: {
-        prepare: (sql: string) =>
-          /SET sent_at = \? WHERE id = \? AND sent_at IS NULL RETURNING/.test(sql)
-            ? { bind: () => ({ first: async () => { const r = row; row = null; return r; } }) }
-            : { bind: (...b: unknown[]) => ({ run: async () => void unclaimed.push(b) }) }, // the unclaim UPDATE
-      },
-    },
-    api: {
-      sendMessage: async () => {
-        if (!refused) {
-          refused = true;
-          throw new TelegramError('sendMessage', 429, 'Too Many Requests', 7);
-        }
-      },
-    },
-    enqueue: async (name: string, input: unknown, opts?: { delay?: number }) => void enqueued.push({ name, input, delay: opts?.delay }),
-  } as unknown as TaskContext;
-  await sendReminder({ reminderId: 1 }, c);
-  assert.deepEqual(enqueued, [{ name: 'sendReminder', input: { reminderId: 1 }, delay: 7 }]);
-  assert.deepEqual(unclaimed, [[1]]); // sent_at cleared again, so the sweep can re-claim it
+test('reminder send claims atomically and retries only after the persisted 429 wait', async () => {
+  const { db, sqlite } = sqliteD1();
+  sqlite.exec("INSERT INTO lab_reminders (user_id, chat_id, text, due_at, created_at) VALUES (42, 42, 'Break', 1, 1)");
+  const { core, api } = fakeCore({ DB: db });
+  const attempts: number[] = [];
+  const jobs: unknown[] = [];
+  const send = api.sendMessage.bind(api);
+  api.sendMessage = async (args) => {
+    attempts.push(Number(args.chat_id));
+    if (attempts.length === 1) throw new TelegramError('sendMessage', 429, 'Wait', 7);
+    return send(args);
+  };
+  const c: TaskContext = { ...core, task: { name: 'sendReminder', enqueuedAt: 0, attempts: 0 },
+    enqueue: async (name, input, options) => void jobs.push({ name, input, options }) };
+  const run = () => sendReminder({ reminderId: 1 }, c);
+  await at(fixedNow, () => Promise.all([run(), run()]));
+  assert.deepEqual(attempts, [42]);
+  assert.deepEqual(jobs, [{ name: 'sendReminder', input: { reminderId: 1 }, options: { delay: 7 } }]);
+  await at(fixedNow + 6, run);
+  assert.deepEqual(attempts, [42]);
+  await at(fixedNow + 7, () => Promise.all([run(), run()]));
+  assert.deepEqual(attempts, [42, 42]);
+  assert.equal(api.sent().length, 1);
+  sqlite.close();
 });
 
 // ---------- quiz ----------
@@ -305,33 +263,36 @@ test('session: a non-admin cannot open a session; an id in ADMIN_CHAT_IDS can', 
 
 // ---------- session summary ----------
 
-test('summary: the task claims a closed session once and sends the counts to every owner', async () => {
-  let claimed = true;
-  const sent: { chat_id: number; text: string }[] = [];
-  const c = {
-    task: { name: 'sendSessionSummary', enqueuedAt: 0, attempts: 0 },
-    env: {
-      ADMIN_CHAT_IDS: '42, 43',
-      DB: {
-        prepare: (sql: string) => {
-          const first = async (...b: unknown[]) => {
-            if (sql.includes('summary_sent_at IS NULL RETURNING')) return claimed ? ((claimed = false), { code: b[1] }) : null;
-            if (sql.includes('FROM lab_sessions WHERE code = ?')) return { code: 'lab1', title: 'Firewall temelleri', opens_at: 1, closes_at: 2 };
-            if (sql.includes('COUNT(*) AS n')) return { n: 3 };
-            if (sql.includes('COUNT(DISTINCT user_id)')) return { n: 2 };
-            return null;
-          };
-          return { bind: (...b: unknown[]) => ({ first: () => first(...b) }), first: () => first() };
-        },
-      },
-    },
-    api: { sendMessage: async (p: { chat_id: number; text: string }) => void sent.push(p) },
-    enqueue: async () => {},
-  } as unknown as TaskContext;
-  await sendSessionSummary({ code: 'lab1' }, c);
-  await sendSessionSummary({ code: 'lab1' }, c); // claimed already: silent
-  assert.deepEqual(sent.map((s) => s.chat_id), [42, 43]);
-  assert.match(sent[0]!.text, /3/);
+test('summary persists per-recipient claims and the 429 retry only sends to that recipient', async () => {
+  const { db, sqlite } = sqliteD1();
+  const sessionId = await seedSession(db, 'lab1');
+  const { core, api } = fakeCore({ DB: db, ADMIN_CHAT_IDS: '42, 43, 42' });
+  const attempts: number[] = [];
+  const jobs: { input: { code: string; sessionId: string; recipientId?: number }; delay?: number }[] = [];
+  const send = api.sendMessage.bind(api);
+  api.sendMessage = async (args) => {
+    const id = Number(args.chat_id);
+    attempts.push(id);
+    if (id === 43 && attempts.filter((value) => value === 43).length === 1) {
+      throw new TelegramError('sendMessage', 429, 'Wait', 30);
+    }
+    return send(args);
+  };
+  const c: TaskContext = { ...core, task: { name: 'sendSessionSummary', enqueuedAt: 0, attempts: 0 },
+    enqueue: async (_, input, options) => void jobs.push({ input: input as typeof jobs[number]['input'], delay: options?.delay }) };
+  const input = { code: 'lab1', sessionId };
+  const run = () => sendSessionSummary(input, c);
+  await at(fixedNow, () => Promise.all([run(), run()]));
+  assert.deepEqual(attempts, [42, 43]);
+  assert.deepEqual(jobs, [{ input: { ...input, recipientId: 43 }, delay: 30 }]);
+  const retry = () => sendSessionSummary(jobs[0]!.input, c);
+  await at(fixedNow + 29, retry);
+  assert.deepEqual(attempts, [42, 43]);
+  await at(fixedNow + 30, () => Promise.all([retry(), retry(), run()]));
+  assert.deepEqual(attempts, [42, 43, 43]);
+  assert.deepEqual(api.sent().map((message) => message.chat_id), [42, 43]);
+  assert.match(String(api.sent()[0]?.text), /Firewall basics/);
+  sqlite.close();
 });
 
 // ---------- Mini App endpoints: initData identity ----------
@@ -388,12 +349,71 @@ test('forget: deletes every user row the module stores', async () => {
   assert.ok(deletes.every((s) => s.binds[0] === 42));
 });
 
-test('cleanup: retention clears sent reminders and long-closed sessions', async () => {
-  const { core, db } = fakeCore();
-  await labBot.cleanup?.({ ...core, bot });
-  const deletes = db.statements.filter((s) => /^DELETE FROM lab_/.test(s.sql));
-  assert.deepEqual(deletes.map((s) => /lab_\w+/.exec(s.sql)![0]).sort(), ['lab_reminders', 'lab_sessions']);
-  const now = Date.now() / 1000;
-  assert.ok(deletes.every((s) => typeof s.binds[0] === 'number' && (s.binds[0] as number) < now)); // a timestamp in the past
-  assert.ok((deletes.find((s) => /lab_sessions/.test(s.sql))!.binds[0] as number) < (deletes.find((s) => /lab_reminders/.test(s.sql))!.binds[0] as number)); // sessions kept longer
+test('cleanup removes expired sessions, their check-ins and their delivery records', async () => {
+  const { db, sqlite } = sqliteD1();
+  const sessionId = await seedSession(db, 'old', fixedNow - 91 * 86_400);
+  sqlite.exec(`INSERT INTO lab_checkins VALUES (42, 'old', 1);
+    INSERT INTO lab_summary_deliveries (session_id, recipient_id) VALUES ('${sessionId}', 43);
+    INSERT INTO lab_reminders (user_id, chat_id, text, due_at, created_at, sent_at) VALUES (42, 42, 'Break', 1, 1, 1)`);
+  await at(fixedNow, () => labBot.cleanup({ ...fakeCore({ DB: db }).core, bot }));
+  for (const table of ['lab_sessions', 'lab_checkins', 'lab_summary_deliveries', 'lab_reminders']) {
+    assert.equal(sqlite.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get()?.n, 0);
+  }
+  sqlite.close();
+});
+
+test('forget confirmation reports rollback and clears only the caller’s counters after success', async () => {
+  const { db, sqlite } = sqliteD1();
+  const { core, api } = fakeCore({ DB: db });
+  sqlite.exec(`INSERT INTO lab_quiz_answers VALUES (42, 'dmz-purpose', 1, 1);
+    INSERT INTO lab_checkins VALUES (42, 'lab1', 1);
+    INSERT INTO counters VALUES ('lab-app:42', 0, 1), ('warned:message:42', 0, 1), ('lab-app:43', 0, 1);
+    CREATE TRIGGER reject_forget BEFORE DELETE ON lab_quiz_answers BEGIN SELECT RAISE(ABORT, 'fixture failure'); END`);
+  const confirm = () => handleCallbackQuery(bot.registry, fakeCallback('forget:yes'), { ...core, bot });
+  await confirm();
+  assert.match(String(api.sent('answerCallbackQuery').at(-1)?.text), /Could not delete/);
+  assert.equal(api.sent('editMessageText').length, 0);
+  assert.equal(sqlite.prepare('SELECT COUNT(*) AS n FROM lab_checkins').get()?.n, 1);
+
+  sqlite.exec('DROP TRIGGER reject_forget');
+  await confirm();
+  assert.match(String(api.sent('editMessageText').at(-1)?.text), /Deleted/);
+  assert.equal(sqlite.prepare('SELECT COUNT(*) AS n FROM lab_quiz_answers').get()?.n, 0);
+  assert.deepEqual(sqlite.prepare('SELECT key FROM counters').all().map((r: { key: string }) => r.key), ['lab-app:43']);
+  sqlite.close();
+});
+
+test('Workers rejects student data and invalid TZ minutes before writing', async () => {
+  const { core, db, api } = fakeCore({ ADMIN_CHAT_IDS: '42' });
+  assert.equal(parseNewSession('lab1 Öğrenci no: 1'), null);
+  assert.equal(parseLocalRemind('09:30 Grade: 95'), null);
+  await handleMessage(bot.registry, fakeMessage('/session lab1 Öğrenci no: 1'), { ...core, bot });
+  await handleMessage(bot.registry, fakeMessage('/remind 09:30 Grade: 95'), { ...core, bot });
+  await handleMessage(bot.registry, fakeMessage('/tz +05:99'), { ...core, bot });
+  assert.match(String(api.sent().at(-1)?.text), /Usage/);
+  assert.equal(db.statements.some(({ sql }) => /INSERT INTO lab_|UPDATE users SET tz_offset/.test(sql)), false);
+  await handleMessage(bot.registry, fakeMessage('/tz +05:59'), { ...core, bot });
+  assert.equal(db.statements.find(({ sql }) => /UPDATE users SET tz_offset/.test(sql))?.binds[0], 359);
+});
+
+test('Workers Mini App shares a per-user quota and requires explicit selection and integer choices', async () => {
+  const { db, sqlite } = sqliteD1();
+  const { core } = fakeCore({ DB: db });
+  const ctx = { ...core, bot, user: { id: 42, is_bot: false, first_name: 'Ada' }, via: 'miniapp', email: null } as EndpointContext;
+  await seedSession(db, 'lab1', fixedNow + 60);
+  await seedSession(db, 'lab2', fixedNow + 120);
+  await at(fixedNow, async () => {
+    await assert.rejects(checkinEndpoint({}, ctx), /Select an open session/);
+    for (const choice of [null, '0', true, 0.5]) {
+      await assert.rejects(quizAnswerEndpoint({ questionId: 'dmz-purpose', choice }, ctx), /Invalid question or choice/);
+    }
+    assert.equal((await checkinEndpoint({ code: 'lab2' }, ctx)).ok, true);
+    for (let i = 0; i < 14; i++) await sessionState({}, ctx);
+    await assert.rejects(checkinEndpoint({ code: 'lab1' }, ctx), /Too many requests/);
+    const other = await sessionState({}, { ...ctx, user: { ...ctx.user, id: 43 } });
+    assert.equal(other.sessions.length, 2);
+  });
+  assert.equal(sqlite.prepare('SELECT COUNT(*) AS n FROM lab_checkins').get()?.n, 1);
+  assert.equal(sqlite.prepare('SELECT COUNT(*) AS n FROM lab_quiz_answers').get()?.n, 0);
+  sqlite.close();
 });

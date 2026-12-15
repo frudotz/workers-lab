@@ -9,25 +9,25 @@
  * limit rides on the atomic cache.incr and kv only keeps the admin ids and the app URL, both written
  * by the owner-run setup task.
  */
-import { db, kv, tasks } from 'sdk';
+import { api, cache, db, kv, tasks } from 'sdk';
 import { eq } from 'sdk/db';
 import { labCheckins, labQuizAnswers, labReminders, labSettings } from '../schema.js';
 import { requireAdmin } from './engine/admin.js';
 import { createBot } from './engine/bot.js';
 import { escapeHtml } from './engine/format.js';
 import { inlineKeyboard } from './engine/keyboard.js';
+import { rateLimit } from './engine/ratelimit.js';
 import { UserError } from './engine/validate.js';
-import { QUESTIONS, findQuestion, scoreAnswers } from './quiz.js';
+import { QUESTIONS, answersOf, findQuestion, recordAnswer, scoreAnswers } from './quiz.js';
 import {
   checkIn, closeSession, createSession, openSessions, recentSessions,
   SESSION_CLOSE_RE, SESSION_CODE_RE, SESSION_NEW_RE, SESSION_DURATION_SEC, sessionStats, summaryText,
 } from './sessions.js';
+import { hasStudentData } from './student-data.js';
 import { formatLocalClock, formatOffset, formatUtcClock, nextDueAt, parseOffset } from './tz.js';
 
 const nowSec = () => Math.floor(Date.now() / 1000);
 const MAX_TASK_DELAY = 24 * 3600; // the platform queues a task at most 24 hours ahead
-
-const answersOf = (userId) => db.select().from(labQuizAnswers).where(eq(labQuizAnswers.userId, userId)).all();
 
 async function tzOf(userId) {
   const row = await db.select().from(labSettings).where(eq(labSettings.userId, userId)).get();
@@ -86,17 +86,21 @@ export const commands = {
       if (!m || Number(m[1]) > 23 || Number(m[2]) > 59) {
         throw new UserError('Usage: /remind 09:30 tea — the time is in your zone (set it with /tz).');
       }
+      const text = m[3].trim();
+      if (hasStudentData(text)) throw new UserError('Remove student numbers and grades from the reminder text.');
       const tz = await tzOf(userId);
       const now = nowSec();
       const dueAt = nextDueAt(now, tz, Number(m[1]), Number(m[2]));
-      const id = `${userId}:${dueAt}`; // one reminder per user per exact due time
-      try {
-        await db.insert(labReminders).values({ id, userId, chatId, text: m[3].trim(), dueAt, createdAt: now }).run();
-      } catch {
-        throw new UserError('You already have a reminder for that exact time.');
+      const { rows } = await db.run(`
+        INSERT INTO lab_reminders (id, user_id, chat_id, text, due_at, created_at)
+        VALUES (lower(hex(randomblob(16))), :userId, :chatId, :text, :dueAt, :now)
+        ON CONFLICT (user_id, due_at) DO NOTHING RETURNING id`,
+      { ':userId': userId, ':chatId': chatId, ':text': text, ':dueAt': dueAt, ':now': now });
+      if (!rows.length) throw new UserError('You already have a reminder for that exact time.');
+      if (dueAt - now <= MAX_TASK_DELAY) {
+        await tasks.enqueue('sendReminder', { id: rows[0].id }, { delay: dueAt - now })
+          .catch(() => console.warn('Reminder enqueue failed; the sweep will retry.'));
       }
-      // Precise delivery while the platform can queue far enough ahead; otherwise the sweep catches it.
-      if (dueAt - now <= MAX_TASK_DELAY) await tasks.enqueue('sendReminder', { id }, { delay: dueAt - now });
       await reply(`OK, I will remind you at: <i>${formatLocalClock(dueAt, tz)}</i>`);
     },
   },
@@ -104,7 +108,8 @@ export const commands = {
   reminders: {
     description: 'Pending reminders',
     run: async ({ userId, reply }) => {
-      const rows = await db.select().from(labReminders).where(eq(labReminders.userId, userId)).all();
+      const rows = await db.all(`SELECT id, text, due_at AS dueAt FROM lab_reminders
+        WHERE user_id = :userId AND claimed_at IS NULL ORDER BY due_at LIMIT 10`, { ':userId': userId });
       if (!rows.length) return reply('You have no pending reminders.');
       const tz = await tzOf(userId);
       const lines = rows.map((r) => `• <code>${formatLocalClock(r.dueAt, tz)}</code> — ${escapeHtml(r.text)}`);
@@ -169,6 +174,7 @@ export const commands = {
       if (!m) return reply('Usage: /session <code> <title>  (open for 2 hours) · /session close <code>');
       const code = m[1].toLowerCase();
       const title = m[2].trim();
+      if (hasStudentData(title)) throw new UserError('Remove student numbers and grades from the session title.');
       const ok = await createSession(code, title);
       if (!ok) throw new UserError('A session with that code already exists.');
       const closes = nowSec() + SESSION_DURATION_SEC;
@@ -192,7 +198,7 @@ export const commands = {
   },
 };
 
-export const bot = createBot({
+const handlers = createBot({
   title: 'Lab Session Manager',
   commands,
   privacyLines: [
@@ -201,26 +207,16 @@ export const bot = createBot({
     'Your reminder texts, their due times (UTC, from your /tz zone) and your time-zone offset itself.',
     'Sessions (code, title, window) hold no personal data; summaries carry counts only.',
   ],
-  forgetHooks: [
-    async (userId) => { await db.delete(labCheckins).where(eq(labCheckins.userId, userId)).run(); },
-    async (userId) => { await db.delete(labQuizAnswers).where(eq(labQuizAnswers.userId, userId)).run(); },
-    async (userId) => { await db.delete(labReminders).where(eq(labReminders.userId, userId)).run(); },
-    async (userId) => { await db.delete(labSettings).where(eq(labSettings.userId, userId)).run(); },
-  ],
   callbacks: {
     // quiz:<questionId>:<choice> — malformed data is refused (fail closed), first answer wins
     'quiz:': async ({ userId, rest, reply }) => {
-      const [qid, raw] = rest.split(':');
+      const [qid, raw, extra] = rest.split(':');
       const q = findQuestion(qid ?? '');
       const choice = Number(raw);
-      if (!q || !Number.isInteger(choice) || choice < 0 || choice >= q.choices.length) {
+      if (!q || extra !== undefined || !/^\d$/.test(raw ?? '') || choice >= q.choices.length) {
         return reply('Invalid choice.');
       }
-      const before = await answersOf(userId);
-      const first = !before.some((a) => a.questionId === q.id);
-      if (first) {
-        await db.insert(labQuizAnswers).values({ userId, questionId: q.id, choice, answeredAt: nowSec() }).run();
-      }
+      const first = await recordAnswer(userId, q.id, choice);
       const rows = await answersOf(userId);
       const score = scoreAnswers(rows);
       const verdict = !first ? ''
@@ -234,12 +230,35 @@ export const bot = createBot({
       await reply(`${verdict}${questionMessage(idx)}`, { reply_markup: inlineKeyboard(quizKeyboard(idx)) });
     },
 
-    // rem:<id> — the row is looked up first, so only the owner's reminder can be deleted
+    // rem:<id> — deletion is scoped to the owner in SQL.
     'rem:': async ({ userId, rest, reply }) => {
-      const row = await db.select().from(labReminders).where(eq(labReminders.id, rest)).get();
-      if (!row || row.userId !== userId) return reply('No such reminder (or it is not yours).');
-      await db.delete(labReminders).where(eq(labReminders.id, rest)).run();
+      const { rowsAffected } = await db.run('DELETE FROM lab_reminders WHERE id = :id AND user_id = :userId',
+        { ':id': rest, ':userId': userId });
+      if (!rowsAffected) return reply('No such reminder (or it is not yours).');
       await reply('Reminder deleted.');
     },
   },
 });
+
+// Use a bot-local confirmation handler so storage failures can be reported explicitly.
+export const bot = {
+  message: handlers.message,
+  async callbackQuery(query) {
+    if (query.data !== 'forget:confirm') return handlers.callbackQuery(query);
+    const userId = query.from.id;
+    if (!await rateLimit(`cb:${userId}`)) {
+      return api.answerCallbackQuery({ callback_query_id: query.id, text: 'Too many requests.' });
+    }
+    let text = 'Your stored data has been deleted.';
+    try {
+      for (const table of [labCheckins, labQuizAnswers, labReminders, labSettings]) {
+        await db.delete(table).where(eq(table.userId, userId)).run();
+      }
+      await Promise.all(['msg', 'cb', 'app'].map((scope) => cache.delete(`rl:${scope}:${userId}`)));
+    } catch {
+      text = 'Could not delete all your data. Please try /forget again.';
+      console.warn('Lab data deletion failed.');
+    }
+    await api.answerCallbackQuery({ callback_query_id: query.id, text, show_alert: true });
+  },
+};

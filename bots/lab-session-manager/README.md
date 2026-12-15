@@ -74,17 +74,17 @@ Every table on both platforms, and what `/forget` does to it (see `bot.json → 
 
 | Table | Columns | `/forget` |
 |---|---|---|
-| `lab_sessions` | code, title, opens_at, closes_at, (workers: summary_sent_at) | kept — shared content, no personal data |
+| `lab_sessions` | code, title, window, unique session id | kept — shared content, no personal data |
 | `lab_checkins` | user_id, session_code, checked_in_at | **deleted** |
 | `lab_quiz_answers` | user_id, question_id, choice, answered_at | **deleted** |
-| `lab_reminders` | user_id, chat_id, text, due_at, (workers: queued_at, sent_at) | **deleted** |
+| `lab_reminders` | user_id, chat_id, text, due_at, queue/claim and retry timestamps | **deleted** |
 | `lab_settings` (tgcloud) | user_id, tz_offset, updated_at | **deleted** |
-| `lab_summaries` (tgcloud) | code, sent_at | kept — "summary sent" mark, no personal data |
-| engine core (workers) | users (incl. `tz_offset`), profiles, events, sessions, counters, seen_updates | engine `/forget` deletes the user rows |
+| `lab_summary_deliveries` (Workers), `lab_summaries` (tgcloud) | session instance, configured admin recipient, claim/retry state | expires with the session |
+| engine core (Workers) | users (incl. `tz_offset`), profiles, events, sessions, counters, locks, web_sessions, web_identities, link_codes, seen_updates | user records and per-user counters are deleted |
+| tgcloud cache / KV | one-minute request counters, configured admin IDs and app URL | request counters are deleted |
 
-No student numbers and no grades (or scores) exist in any table — the unit tests assert this
-statically against the migration and the schema. The quiz score is computed at read time and never
-persisted. Session summaries carry counts only, never participant identities.
+The reminder and session commands reject common student-number and grade patterns in their text.
+The quiz score is computed at read time. Session summaries carry aggregate counts.
 
 ## Threat model & security controls
 
@@ -100,9 +100,10 @@ persisted. Session summaries carry counts only, never participant identities.
   unconfigured.
 - **Injection:** every user or external string is rendered through `escapeHtml` before it reaches a
   `parse_mode: HTML` message (reminder texts, session titles, quiz strings).
-- **At-most-once delivery:** Workers queue tasks claim their row (`sent_at` / `summary_sent_at`)
-  before sending; `max_retries: 0`. On tgcloud, delivered reminders are deleted and lost tasks are
-  healed by the sweep. Flood control (429) re-queues after `retry_after`.
+- **At-most-once delivery:** tasks atomically claim the reminder or the session-recipient pair
+  before sending. An explicit Telegram 429 records the earliest retry time and requeues that
+  delivery. The scheduled sweep recovers refused or lost queue entries. A claimed delivery with
+  an unknown send outcome stays claimed to avoid sending twice.
 - **Quota hygiene (serverless-first):** no KV write per request, update or tick — rate limits use
   D1 counters (Workers) and the atomic `cache.incr` (tgcloud); kv on tgcloud is written only by the
   owner-run `tasks/setup`. Both halves use a **single** scheduled trigger that dispatches by time,
@@ -136,8 +137,13 @@ npx tgcloud run tasks/setup '{ adminIds: [YOUR_TELEGRAM_ID], appUrl: "https://ap
 npx tgcloud status
 ```
 
-The `*/5` sweep can be tested locally on Workers with `--test-scheduled` (curl
-`/__scheduled?cron=* * * * *`).
+Workers uses a one-minute dispatch cron locally and in production. Use `--test-scheduled` to
+invoke it with `/__scheduled?cron=* * * * *`. The tgcloud sweep runs every five minutes.
+
+On an existing tgcloud installation, pause check-in and quiz writes during the schema upgrade.
+Run `npx tgcloud run tasks/prepareUniqueRows` before applying the new unique indexes with
+`npx tgcloud migrate`. The preparation task keeps the first recorded check-in and quiz answer
+in each duplicate group. Fresh installations need only the normal migration.
 
 ## Limits
 
@@ -146,22 +152,19 @@ The `*/5` sweep can be tested locally on Workers with `--test-scheduled` (curl
   so a Serverless reminder can arrive up to ~5 minutes late in the worst case.
 - The minute cron is 1,440 invocations/day (Workers); the queries it runs are tiny and indexed, and
   it replaces one cron per reminder time zone — the whole point of dispatch-by-time.
-- Session summaries need `ADMIN_CHAT_IDS` (Workers) or `adminIds` in setup (tgcloud); without them
-  the summary is suppressed with a warning instead of leaking to nobody-configured.
-- On tgcloud the query builder has no `UPDATE`: closing a session and "summary sent" marks are
-  upserts/insert-log rows; a flood-waited summary retry may duplicate a message to an admin who
-  already received it.
-- Check-in codes are typed (or deep-linked via the Mini App); there is no QR or geolocation —
-  deliberately, to keep the data set minimal.
-- Quiz answers are one-shot per question by design (first answer wins); on tgcloud this is a
-  read-then-write, safe under the per-user rate limit but not a database-level constraint like the
-  Workers `ON CONFLICT DO NOTHING`.
-- No more than 10 overdue reminders are re-enqueued per sweep run (SDK cap); the rest follow on the
-  next sweep.
+- Summary deliveries use the configured `ADMIN_CHAT_IDS` (Workers) or `adminIds` (tgcloud).
+  Each summary task handles up to 10 pending recipients. The next sweep picks up the rest.
+- Check in with a typed session code or by selecting an open session in the Mini App. When there
+  are multiple open sessions, a session code is required.
+- Quiz answers use database uniqueness and keep the first answer for each question.
+- The tgcloud sweep shares a budget of 10 task enqueues between overdue reminders and summaries.
+- `/tz` stores a fixed UTC offset. Daylight saving time (DST) changes require updating the offset
+  manually, and existing reminders keep their original UTC due time. IANA time-zone support is
+  outside the project scope.
 
 ## Tests
 
-`workers/tests/lab-session-manager.test.ts` (16 tests) and `tgcloud/tests/tgcloud.test.mjs` (13
-tests) cover the TZ math across zones, the single-cron dispatch, at-most-once task semantics,
-fail-closed inputs, admin guards, the initData identity proof, `/forget` coverage and the static
-"no student numbers / no grades" proof. Run everything with `npm run check` at the repository root.
+`workers/tests/lab-session-manager.test.ts` and `tgcloud/tests/tgcloud.test.mjs` cover atomic writes,
+concurrent delivery claims, 429 and queue recovery, verified Mini App identity, request limits,
+input validation, data deletion, and fixed-offset time conversion. Run `npm run check` at the
+repository root.

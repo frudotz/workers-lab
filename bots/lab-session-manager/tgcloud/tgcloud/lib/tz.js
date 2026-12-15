@@ -7,7 +7,7 @@
 /** "+3", "-5", "+05:30", "UTC+3" → minutes; null when it is not an offset between -12:00 and +14:00. */
 export function parseOffset(raw) {
   const m = /^(?:utc|gmt)?\s*([+-])\s*(\d{1,2})(?::?(\d{2}))?$/i.exec(String(raw ?? '').trim());
-  if (!m) return null;
+  if (!m || Number(m[3] ?? 0) > 59) return null;
   const min = (Number(m[2]) * 60 + Number(m[3] ?? 0)) * (m[1] === '-' ? -1 : 1);
   return min >= -720 && min <= 840 ? min : null;
 }

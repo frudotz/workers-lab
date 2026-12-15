@@ -9,6 +9,7 @@ import {
   type BotContext, type TaskContext,
 } from '@workers-lab/engine';
 import { QUIZ_QUESTIONS } from './quiz';
+import { hasStudentData } from './student-data';
 
 export const SESSION_DURATION_SEC = 2 * 3_600;
 /** The code fragment without anchors, so other patterns can embed it. */
@@ -27,7 +28,8 @@ export interface SessionRow {
 export function parseNewSession(args: string): { code: string; title: string } | null {
   const m = new RegExp(`^(${CODE})\\s+(\\S.{1,99})$`, 'i').exec(args.trim());
   if (!m) return null;
-  return { code: m[1]!.toLowerCase(), title: m[2]!.trim() };
+  const title = m[2]!.trim();
+  return hasStudentData(title) ? null : { code: m[1]!.toLowerCase(), title };
 }
 
 export async function createSession(
@@ -36,7 +38,7 @@ export async function createSession(
 ): Promise<void> {
   try {
     await db
-      .prepare('INSERT INTO lab_sessions (code, title, opens_at, closes_at, created_at) VALUES (?, ?, ?, ?, ?)')
+      .prepare('INSERT INTO lab_sessions (code, title, opens_at, closes_at, created_at, session_id) VALUES (?, ?, ?, ?, ?, lower(hex(randomblob(16))))')
       .bind(s.code, s.title, s.opensAt, s.closesAt, nowSec())
       .run();
   } catch (e) {
@@ -47,7 +49,7 @@ export async function createSession(
 
 export async function closeSession(db: D1Database, code: string): Promise<SessionRow | null> {
   return db
-    .prepare('UPDATE lab_sessions SET closes_at = ? WHERE code = ? RETURNING code, title, opens_at, closes_at')
+    .prepare('UPDATE lab_sessions SET closes_at = min(closes_at, ?) WHERE code = ? RETURNING code, title, opens_at, closes_at')
     .bind(nowSec(), code)
     .first<SessionRow>();
 }
@@ -88,10 +90,14 @@ export async function checkIn(
   const session = await findOpenSession(db, code, nowSec());
   if (!session) return null;
   const row = await db
-    .prepare('INSERT INTO lab_checkins (user_id, session_code, checked_in_at) VALUES (?, ?, ?) ON CONFLICT DO NOTHING RETURNING session_code')
+    .prepare(`INSERT INTO lab_checkins (user_id, session_code, checked_in_at)
+      SELECT ?1, code, ?3 FROM lab_sessions WHERE code = ?2 AND opens_at <= ?3 AND closes_at > ?3
+      ON CONFLICT DO NOTHING RETURNING session_code`)
     .bind(userId, code, nowSec())
     .first<{ session_code: string }>();
-  return { already: row == null, session };
+  if (row) return { already: false, session };
+  const stillOpen = await findOpenSession(db, code, nowSec());
+  return stillOpen ? { already: true, session: stillOpen } : null;
 }
 
 export async function checkedInCodes(db: D1Database, userId: number): Promise<string[]> {
@@ -102,10 +108,11 @@ export async function checkedInCodes(db: D1Database, userId: number): Promise<st
   return results.map((r) => r.session_code);
 }
 
-export async function sessionStats(db: D1Database, code: string) {
+export async function sessionStats(db: D1Database, code: string, sessionId: string | null = null) {
   const session = await db
-    .prepare('SELECT code, title, opens_at, closes_at FROM lab_sessions WHERE code = ?')
-    .bind(code)
+    .prepare(`SELECT code, title, opens_at, closes_at FROM lab_sessions WHERE code = ?1
+      AND (?2 IS NULL OR (session_id = ?2 AND closes_at <= ?3))`)
+    .bind(code, sessionId, nowSec())
     .first<SessionRow>();
   if (!session) return null;
   const checkins = await db
@@ -143,42 +150,62 @@ export function summaryText(
   );
 }
 
-/**
- * The minute sweep's session half: queue one summary task per closed, not-yet-summarized session.
- * The task claims the row (summary_sent_at) itself, so a re-queue cannot double-send.
- */
-export async function dispatchSessionSummaries(c: BotContext): Promise<void> {
-  const { results } = await c.env.DB
-    .prepare('SELECT code FROM lab_sessions WHERE closes_at <= ? AND summary_sent_at IS NULL ORDER BY closes_at LIMIT 10')
-    .bind(nowSec())
-    .all<{ code: string }>();
-  await Promise.all(results.map((r) => c.enqueue('sendSessionSummary', { code: r.code })));
-  if (results.length) log('info', 'lab session summaries queued', { count: results.length });
+function summaryRecipients(env: BotContext['env']): number[] {
+  return [...new Set(list(env.ADMIN_CHAT_IDS).map(Number).filter((id) => Number.isSafeInteger(id) && id > 0))];
 }
 
-/** Claims the session (summary_sent_at), then sends the counts to every owner in ADMIN_CHAT_IDS.
- * A flood-control retry re-enters with `retry: true`, past the claim, because the row is already taken. */
-export const sendSessionSummary = defineTask<{ code: string; retry?: boolean }, TaskContext>('sendSessionSummary', async ({ code, retry }, c) => {
-  if (!retry) {
-    const claimed = await c.env.DB
-      .prepare('UPDATE lab_sessions SET summary_sent_at = ? WHERE code = ? AND summary_sent_at IS NULL RETURNING code')
-      .bind(nowSec(), code)
-      .first<{ code: string }>();
-    if (!claimed) return; // already summarized
-  }
+type SummaryInput = { code: string; sessionId: string; recipientId?: number };
 
-  const stats = await sessionStats(c.env.DB, code);
+/** Queue closed sessions with at least one eligible recipient. Delivery claims live in D1. */
+export async function dispatchSessionSummaries(c: BotContext): Promise<void> {
+  const recipients = summaryRecipients(c.env);
+  if (!recipients.length) return;
+  const { results } = await c.env.DB.prepare(`
+    SELECT s.code, s.session_id AS sessionId FROM lab_sessions s
+    WHERE s.closes_at <= ?1 AND s.summary_sent_at IS NULL AND s.session_id IS NOT NULL
+      AND EXISTS (
+        SELECT 1 FROM json_each(?2) admin
+        LEFT JOIN lab_summary_deliveries d ON d.session_id = s.session_id AND d.recipient_id = admin.value
+        WHERE d.recipient_id IS NULL OR d.retry_at <= ?1
+      )
+    ORDER BY s.closes_at LIMIT 10`)
+    .bind(nowSec(), JSON.stringify(recipients))
+    .all<SummaryInput>();
+  await Promise.all(results.map((input) => c.enqueue('sendSessionSummary', input)));
+}
+
+/** A claim suppresses duplicates. Only a definite 429 makes that recipient retryable. */
+export const sendSessionSummary = defineTask<SummaryInput, TaskContext>('sendSessionSummary', async (input, c) => {
+  const { code, sessionId, recipientId } = input;
+  if (typeof sessionId !== 'string') return;
+  const admins = summaryRecipients(c.env);
+  const recipients = recipientId === undefined ? admins : admins.filter((id) => id === recipientId);
+  if (!recipients.length) return;
+  const stats = await sessionStats(c.env.DB, code, sessionId);
   if (!stats) return;
-  const admins = list(c.env.ADMIN_CHAT_IDS);
-  if (!admins.length) return log('warn', 'summary has no recipients: set ADMIN_CHAT_IDS', { code });
-
   const text = summaryText('tr', stats);
-  for (const id of admins) {
+  const { results: pending } = await c.env.DB.prepare(`
+    SELECT admin.value AS id FROM json_each(?2) admin
+    LEFT JOIN lab_summary_deliveries d ON d.session_id = ?1 AND d.recipient_id = admin.value
+    WHERE d.recipient_id IS NULL OR d.retry_at <= ?3 LIMIT 10`)
+    .bind(sessionId, JSON.stringify(recipients), nowSec()).all<{ id: number }>();
+
+  for (const { id } of pending) {
+    const claimed = await c.env.DB.prepare(`
+      INSERT INTO lab_summary_deliveries (session_id, recipient_id)
+      SELECT session_id, ?2 FROM lab_sessions
+      WHERE session_id = ?1 AND closes_at <= ?3 AND summary_sent_at IS NULL
+      ON CONFLICT (session_id, recipient_id) DO UPDATE SET retry_at = NULL
+      WHERE lab_summary_deliveries.retry_at <= ?3 RETURNING recipient_id`)
+      .bind(sessionId, id, nowSec()).first();
+    if (!claimed) continue;
     try {
-      await c.api.sendMessage({ chat_id: Number(id), text, parse_mode: 'HTML' });
+      await c.api.sendMessage({ chat_id: id, text, parse_mode: 'HTML' });
     } catch (err) {
-      if (err instanceof TelegramError && err.retryAfter) {
-        await c.enqueue('sendSessionSummary', { code, retry: true }, { delay: err.retryAfter });
+      if (err instanceof TelegramError && err.code === 429 && err.retryAfter && err.retryAfter > 0) {
+        await c.env.DB.prepare('UPDATE lab_summary_deliveries SET retry_at = ? WHERE session_id = ? AND recipient_id = ?')
+          .bind(nowSec() + err.retryAfter, sessionId, id).run();
+        await c.enqueue('sendSessionSummary', { code, sessionId, recipientId: id }, { delay: err.retryAfter });
         return;
       }
       log('warn', 'summary send failed', { code, error: String(err) });

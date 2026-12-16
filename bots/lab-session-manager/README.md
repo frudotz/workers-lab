@@ -96,6 +96,10 @@ The quiz score is computed at read time. Session summaries carry aggregate count
   the engine verifies (HMAC-SHA256 over the launch data, expiry-checked) before an endpoint runs.
   Endpoints use `c.user` / `ctx.initData.user` only — a `user_id` in a request body is ignored (unit
   tested). The correct quiz answers never leave the server.
+- **Public door:** `workers_dev` stays `true`, as in `bots/_template`, so a student without a custom
+  domain still gets one HTTPS entry point. This Worker has no inner Workers; every route is behind
+  the webhook secret, the `ADMIN_TOKEN` or a Telegram-signed `initData`. Behind a custom domain, set
+  `workers_dev` to `false`.
 - **Admin boundaries:** `/session` and `/summary` sit behind `ownerOnly()` (`ADMIN_CHAT_IDS`) on
   Workers and `requireAdmin` (kv-stored ids, owner-run setup) on tgcloud — both fail closed when
   unconfigured.
